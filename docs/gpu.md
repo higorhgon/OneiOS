@@ -734,7 +734,9 @@ bytes per page) of the page as last synchronized; 0 means not known yet.
 
 The 10 s line shows `scan X KiB (unchanged Y KiB)`. Still a full scan of every mappable BO per submit: Darwin Turnip
 names only IB1 BOs in `GEM_SUBMIT`, so the submit's BO list cannot replace it, and nothing tells the host which guest
-pages the CPU wrote.
+pages the CPU wrote. Since 2026-12-09 the line also says `BOs synced: a context's own X KiB, shared Y KiB`: the
+bytes of the BOs put to the upload and the download, by who owns them (shared: display surfaces and BOs attached to
+several contexts). A host-blob route ([s23.md](s23.md)) would take only a context's own BOs out of the scan.
 Host tests: `page_hash_sees_every_byte_and_is_never_zero`,
 `a_cpu_write_during_a_submit_survives_the_write_back_of_pages_the_gpu_did_not_write`,
 `unchanged_pages_are_neither_uploaded_nor_written_back`.

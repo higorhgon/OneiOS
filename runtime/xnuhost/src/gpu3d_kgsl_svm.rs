@@ -608,6 +608,10 @@ struct SyncTelemetry {
     /// Since the start: write-backs skipped because the BO no longer owned its guest pages ([`BoLife`]).
     gone_bos: AtomicU64,
     gone_bytes: AtomicU64,
+    /// Bytes of the BOs put to the upload and the download per period: a context's own, and shared ones (display
+    /// surfaces, BOs attached to several contexts).
+    own_bytes: AtomicU64,
+    shared_bytes: AtomicU64,
 }
 
 impl SyncTelemetry {
@@ -2568,13 +2572,18 @@ impl KgslSvm {
                 let ResKind::Guest { entries, .. } = &r.kind else { continue };
 
                 let needs_sync = bo.mappable || r.shared || is_cmd_bo;
+                // What the scan covers, by who owns the BO: a host-blob route (docs/s23.md) would take a
+                // context's own BOs out of it, not the shared ones (display surfaces, BOs of several contexts).
+                let side = if r.shared { &self.telemetry.shared_bytes } else { &self.telemetry.own_bytes };
                 if needs_sync {
                     let force_full = !bo.uploaded_once && !svm.use_writeback;
                     uploads.push(UploadBo { svm: svm.clone(), entries: entries.clone(), force_full });
                     bo.uploaded_once = true;
+                    side.fetch_add(r.size, Ordering::Relaxed);
                 }
                 if (bo.mappable || r.shared) && !bo.gpu_readonly {
                     write_bos.push(DownloadBo { svm, entries: entries.clone(), life: bo.life.clone() });
+                    side.fetch_add(r.size, Ordering::Relaxed);
                 }
             }
 
@@ -2722,6 +2731,8 @@ impl KgslSvm {
         let scan_kib = self.telemetry.scan_bytes.swap(0, Ordering::Relaxed) >> 10;
         let up_kib = self.telemetry.upload_bytes.swap(0, Ordering::Relaxed) >> 10;
         let dl_kib = self.telemetry.download_bytes.swap(0, Ordering::Relaxed) >> 10;
+        let own_kib = self.telemetry.own_bytes.swap(0, Ordering::Relaxed) >> 10;
+        let shared_kib = self.telemetry.shared_bytes.swap(0, Ordering::Relaxed) >> 10;
         st.retired_said = retired;
         st.since = now;
         let safety = format!(
@@ -2751,7 +2762,8 @@ impl KgslSvm {
                 &format!(
                     "gpu: {secs} s host: kgsl-svm fences {fences_n}, mean {mean_us} us max {max_us} us \
                      (gpu {gpu_mean} us, up {up_mean} us, inv {inv_mean} us, dl {dl_mean} us); \
-                     submits {submits}, scan {scan_kib} KiB (unchanged {same_kib} KiB), upload {up_kib} KiB, download {dl_kib} KiB; {safety}"
+                     submits {submits}, scan {scan_kib} KiB (unchanged {same_kib} KiB), upload {up_kib} KiB, download {dl_kib} KiB; \
+                     BOs synced: a context's own {own_kib} KiB, shared {shared_kib} KiB; {safety}"
                 ),
             );
         }
@@ -4284,6 +4296,9 @@ mod tests {
         }
         // Verify all 6 MiB were scanned on both upload and download (12 MiB total).
         assert_eq!(h.gpu.telemetry.scan_bytes.load(Ordering::Relaxed), 2 * bo_size);
+        // The BO is this context's own: counted on that side (with the command BO), none as shared.
+        assert!(h.gpu.telemetry.own_bytes.load(Ordering::Relaxed) >= 2 * bo_size);
+        assert_eq!(h.gpu.telemetry.shared_bytes.load(Ordering::Relaxed), 0);
         // Verify FROM_GPU cache invalidations were split into 6 x 1 MiB chunk calls.
         let syncs = dev.inner.lock().unwrap().sync_calls.clone();
         let from_gpu: Vec<_> = syncs
