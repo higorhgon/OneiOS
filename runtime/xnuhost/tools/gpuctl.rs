@@ -32,6 +32,10 @@
 //!                     map page by page); 50 rounds of 6 buffers (4 KiB to 64 MiB) imported whole, bound into a VBO at
 //!                     child offset 0, their first and last pages written and a word copied between two by the GPU, read
 //!                     back by the CPU, unbound and freed; what a whole 16 MiB bind and unbind cost (300 pairs)
+//!   gpuctl useraddr   (not in the run of all) user memory imported into KGSL by address: anonymous private and
+//!                     shared memory (the control), a memfd mapped through a second open closed at once, and one with
+//!                     its descriptor open; through GPUOBJ_IMPORT and MAP_USER_MEM, each with no flag, io-coherent,
+//!                     cpu-map and both; each import a GPU write and copy read back by the CPU (the memfd's own map)
 //! It stands where virtio_gpu.rs stands in xnuhost: the same renderer (gpu3d_kgsl.rs), a memfd of its own as the guest's
 //! RAM. Each step prints what it found; the last line is "ok" or the step that failed and why. Nothing is left behind:
 //! the KGSL contexts and the memory go with the process.
@@ -190,6 +194,8 @@ const K_BIND: u32 = iowr(0x56, std::mem::size_of::<KRanges>());
 const K_VBO: u64 = 1 << 34;
 const K_VBO_NO_MAP_ZERO: u64 = 1 << 35; // the reservation alone, without the zero page mapped over it: quick
 const K_IOCOHERENT: u64 = 1 << 31;
+/// KGSL_CACHEMODE_WRITEBACK (bits 26-27 = 3): KGSL honours io-coherence only for cached memory.
+const K_WB: u64 = 3 << 26;
 const ROUTE_BYTES: u64 = 1 << 20;
 
 /// UDMABUF_CREATE (linux/udmabuf.h): `_IOW('u', 0x42, struct udmabuf_create)`.
@@ -1944,6 +1950,482 @@ fn blobs_child(_: u64) -> i32 {
     }
 }
 
+// ---- useraddr: user memory imported into KGSL by address, a control beside the guest RAM's memfd -----------------
+// `routes` and `heap` found KGSL refusing a memfd by address (EINVAL, every flag), but tried no other memory: is the
+// call wrong, or the memfd refused? Qualcomm's own Vulkan driver takes host pointers (iDroid's GPU host gives it a
+// memfd region that way), so this tries each kind of memory, both ioctls and four flag sets, and checks a GPU write.
+#[repr(C)]
+#[derive(Default)]
+struct KMapUserMem {
+    fd: i32,
+    gpuaddr: u64,
+    len: u64,
+    offset: u64,
+    hostptr: u64,
+    memtype: u32,
+    flags: u32,
+}
+const K_MAP_USER_MEM: u32 = iowr(0x15, std::mem::size_of::<KMapUserMem>());
+/// IOCTL_KGSL_SHAREDMEM_FREE: `_IOW(0x09, 0x21, struct kgsl_sharedmem_free { unsigned long gpuaddr })`.
+const K_SHAREDMEM_FREE: u32 = iow(0x21, 8);
+const USERADDR_BYTES: u64 = 16 << 20;
+
+/// The memory a try imports: where it is mapped (the import's address), and a map of the same pages the CPU checks
+/// through (the same one, or the memfd's own map, as the guest's tasks would).
+struct UserMem {
+    at: *mut u8,
+    check: *mut u8,
+    maps: Vec<*mut libc::c_void>,
+    _fd: Option<OwnedFd>,
+}
+
+impl Drop for UserMem {
+    fn drop(&mut self) {
+        for &m in &self.maps {
+            // SAFETY: maps of USERADDR_BYTES made in user_mem.
+            unsafe { libc::munmap(m, USERADDR_BYTES as usize) };
+        }
+    }
+}
+
+/// Memory of `kind`: 0 anonymous private, 1 anonymous shared, 2 a memfd mapped through a second open closed at once
+/// (in no fd table, what xnuhost would do), 3 a memfd mapped with its descriptor open. Prefaulted.
+fn user_mem(kind: u32) -> io::Result<UserMem> {
+    let map = |flags: i32, fd: RawFd| {
+        // SAFETY: a new map of USERADDR_BYTES; unmapped in drop.
+        let p = unsafe {
+            libc::mmap(std::ptr::null_mut(), USERADDR_BYTES as usize, libc::PROT_READ | libc::PROT_WRITE, flags, fd, 0)
+        };
+        if p == libc::MAP_FAILED {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(p)
+        }
+    };
+    let m = match kind {
+        0 | 1 => {
+            let share = if kind == 0 { libc::MAP_PRIVATE } else { libc::MAP_SHARED };
+            let p = map(share | libc::MAP_ANONYMOUS, -1)?;
+            UserMem { at: p as *mut u8, check: p as *mut u8, maps: vec![p], _fd: None }
+        }
+        _ => {
+            let fd = xh_core::fd::sealed_memfd(c"gpuctl-useraddr", 0, USERADDR_BYTES)?;
+            let own = map(libc::MAP_SHARED, fd.as_raw_fd())?;
+            let at = if kind == 2 {
+                let path = std::ffi::CString::new(format!("/proc/self/fd/{}", fd.as_raw_fd())).unwrap_or_default();
+                // SAFETY: opens a path; closed at once below.
+                let second = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+                if second < 0 {
+                    let e = io::Error::last_os_error();
+                    // SAFETY: the map made above.
+                    unsafe { libc::munmap(own, USERADDR_BYTES as usize) };
+                    return Err(e);
+                }
+                let view = map(libc::MAP_SHARED, second);
+                // SAFETY: the second open; its map keeps the pages.
+                unsafe { libc::close(second) };
+                match view {
+                    Ok(v) => v,
+                    Err(e) => {
+                        // SAFETY: the map made above.
+                        unsafe { libc::munmap(own, USERADDR_BYTES as usize) };
+                        return Err(e);
+                    }
+                }
+            } else {
+                own
+            };
+            let maps = if at == own { vec![own] } else { vec![own, at] };
+            UserMem { at: at as *mut u8, check: own as *mut u8, maps, _fd: Some(fd) }
+        }
+    };
+    // SAFETY: inside the map.
+    unsafe { std::ptr::write_bytes(m.at, 0, USERADDR_BYTES as usize) };
+    Ok(m)
+}
+
+/// `dc civac` (clean and invalidate to the point of coherency) of every cache line of [p, p + len), then one `dsb sy`:
+/// lets the CPU see what the GPU wrote, and the GPU what the CPU wrote, on memory the GPU does not snoop. Linux lets
+/// EL0 run it.
+fn cache_clean_invalidate_range(p: *const u8, len: usize) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut at = p as usize & !63;
+        let end = p as usize + len;
+        while at < end {
+            // SAFETY: a cache maintenance of a mapped address; no memory is changed.
+            unsafe { std::arch::asm!("dc civac, {0}", in(reg) at, options(nostack, preserves_flags)) };
+            at += 64;
+        }
+        // SAFETY: a barrier.
+        unsafe { std::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (p, len);
+}
+
+/// [`cache_clean_invalidate_range`] of the one line of `p`.
+fn cache_clean_invalidate(p: *const u8) {
+    cache_clean_invalidate_range(p, 1);
+}
+
+/// The GPU writes the first and the last page of [gpu, +USERADDR_BYTES) and copies a CPU-written word between them;
+/// the CPU reads all three through `check`, first as they are (does the GPU's write reach the CPU's cache?), then after
+/// a clean and invalidate of their lines. With `clean` the CPU's lines are cleaned before the submit too (an import that
+/// is not io-coherent needs it). "PASS", "PASS after a cache clean" or what failed.
+fn useraddr_gpu(kgsl: BorrowedFd<'_>, gpu: u64, check: *mut u8, clean: bool) -> String {
+    const SEEDED: u32 = 0x00c0_ffee;
+    let last = USERADDR_BYTES - 4096 + 128;
+    let copy_to = USERADDR_BYTES - 512;
+    let word = |at: u64| check.wrapping_add(at as usize) as *mut u32;
+    // SAFETY: inside the map (all offsets under USERADDR_BYTES).
+    unsafe {
+        word(64).write_volatile(0);
+        word(last).write_volatile(0);
+        word(256).write_volatile(SEEDED);
+        word(copy_to).write_volatile(0);
+    }
+    // What the CPU wrote reaches memory before the GPU reads or writes there, unless the import is to show that the GPU
+    // sees the CPU's caches by itself (io-coherent): the guest's tasks write through caches no one cleans.
+    if clean {
+        for at in [64, last, 256, copy_to] {
+            cache_clean_invalidate(word(at) as *const u8);
+        }
+    }
+    let mut words = Vec::new();
+    for (off, v) in [(64u64, 0xd000_0001u32), (last, 0xd000_0002)] {
+        let a = gpu + off;
+        words.extend([pkt7(0x3d, 3), a as u32, (a >> 32) as u32, v]);
+    }
+    let (src, dst) = (gpu + 256, gpu + copy_to);
+    words.extend([pkt7(0x73, 5), 0, dst as u32, (dst >> 32) as u32, src as u32, (src >> 32) as u32]);
+    words.push(pkt7(0x10, 0));
+    if let Err(e) = run_ib(kgsl, &words) {
+        return format!("FAIL {e}");
+    }
+    let want = [0xd000_0001, 0xd000_0002, SEEDED];
+    // SAFETY: as above.
+    let read = || unsafe { [word(64).read_volatile(), word(last).read_volatile(), word(copy_to).read_volatile()] };
+    let got = read();
+    if got == want {
+        return "PASS".to_owned();
+    }
+    for at in [64, last, copy_to] {
+        cache_clean_invalidate(word(at) as *const u8);
+    }
+    let again = read();
+    if again == want {
+        "PASS after a cache clean (not coherent)".to_owned()
+    } else {
+        format!("FAIL read 0x{:x}, 0x{:x}, 0x{:x} (after a cache clean too)", again[0], again[1], again[2])
+    }
+}
+
+fn useraddr_child(_: u64) -> i32 {
+    let kgsl = match open("/dev/kgsl-3d0", true) {
+        Ok(fd) => fd,
+        Err(e) => {
+            println!("  /dev/kgsl-3d0: {}", error_text(&e));
+            return 3;
+        }
+    };
+    let kgsl = kgsl.as_fd();
+    let kinds =
+        ["anonymous, private", "anonymous, shared", "memfd, its descriptor closed", "memfd, its descriptor open"];
+    let flag_sets = [
+        (0u64, "plain"),
+        (K_IOCOHERENT | K_WB, "io-coherent, cached"),
+        (K_USE_CPU_MAP, "cpu-map"),
+        (K_USE_CPU_MAP | K_IOCOHERENT | K_WB, "cpu-map, io-coherent, cached"),
+    ];
+    let mut works = [false; 4];
+    for (kind, name) in kinds.iter().enumerate() {
+        for call in ["GPUOBJ_IMPORT", "MAP_USER_MEM"] {
+            let mut parts = Vec::new();
+            for (flags, fname) in flag_sets {
+                let mem = match user_mem(kind as u32) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        parts.push(format!("{fname}: no memory ({})", why(&e)));
+                        continue;
+                    }
+                };
+                let imported = if call == "GPUOBJ_IMPORT" {
+                    let mut virtaddr = mem.at as u64;
+                    let mut req = KImport {
+                        private: &mut virtaddr as *mut u64 as u64,
+                        priv_len: 8,
+                        flags,
+                        kind: 2, // KGSL_USER_MEM_TYPE_ADDR
+                        ..Default::default()
+                    };
+                    ioctl(kgsl, K_IMPORT, &mut req).map(|()| {
+                        let mut info = KInfo { id: req.id, ..Default::default() };
+                        let _ = ioctl(kgsl, K_INFO, &mut info);
+                        (info.gpuaddr, Some(req.id))
+                    })
+                } else {
+                    let mut req = KMapUserMem {
+                        fd: -1,
+                        len: USERADDR_BYTES,
+                        hostptr: mem.at as u64,
+                        memtype: 2, // KGSL_USER_MEM_TYPE_ADDR
+                        flags: flags as u32,
+                        ..Default::default()
+                    };
+                    ioctl(kgsl, K_MAP_USER_MEM, &mut req).map(|()| (req.gpuaddr, None))
+                };
+                match imported {
+                    Err(e) => parts.push(format!("{fname}: {}", why(&e))),
+                    Ok((gpu, id)) => {
+                        let r = useraddr_gpu(kgsl, gpu, mem.check, flags & K_IOCOHERENT == 0);
+                        works[kind] |= r.starts_with("PASS");
+                        parts.push(format!("{fname}: imported at 0x{gpu:x}, GPU write and copy {r}"));
+                        match id {
+                            Some(id) => k_release(kgsl, id),
+                            None => {
+                                let mut g = gpu;
+                                let _ = ioctl(kgsl, K_SHAREDMEM_FREE, &mut g);
+                            }
+                        }
+                    }
+                }
+            }
+            println!("  {name}, {call}: {}", parts.join("; "));
+        }
+    }
+    println!(
+        "  user memory by address that the GPU writes and the CPU sees: {}",
+        kinds
+            .iter()
+            .zip(works)
+            .map(|(n, w)| format!("{n} {}", if w { "yes" } else { "no" }))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let svm = useraddr_svm(kgsl);
+    if works[2] && svm {
+        0
+    } else if works[2] {
+        5
+    } else if works[0] || works[1] {
+        4
+    } else {
+        1
+    }
+}
+
+/// The SVM renderer's model with no copy: a guest buffer's pages (here the two halves of a memfd, in the other order,
+/// as a buffer's pages lie in the guest's RAM) mapped at the GPU address the guest chose, inside KGSL's SVM range, and
+/// that range imported with MAP_USER_MEM and cpu-map, so the GPU's address is the CPU's. The memfd's descriptor stays
+/// open, as xnuhost's RAM's does. True when one base works.
+fn useraddr_svm(kgsl: BorrowedFd<'_>) -> bool {
+    let half = USERADDR_BYTES / 2;
+    let fd = match xh_core::fd::sealed_memfd(c"gpuctl-useraddr-svm", 0, USERADDR_BYTES) {
+        Ok(fd) => fd,
+        Err(e) => {
+            println!("  FAIL a memfd for the SVM tries: {}", error_text(&e));
+            return false;
+        }
+    };
+    let mut any = false;
+    for base in [0x4000_0000u64, 0x10_0000_0000, 0x3c_0000_0000] {
+        let mut mapped = Vec::new();
+        for (at, offset) in [(base, half as i64), (base + half, 0i64)] {
+            // SAFETY: a fixed map that never replaces one (MAP_FIXED_NOREPLACE); unmapped below.
+            let got = unsafe {
+                libc::mmap(
+                    at as *mut libc::c_void,
+                    half as usize,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED | MAP_FIXED_NOREPLACE,
+                    fd.as_raw_fd(),
+                    offset,
+                )
+            };
+            if got as u64 != at {
+                if got != libc::MAP_FAILED {
+                    // SAFETY: placed elsewhere: undone.
+                    unsafe { libc::munmap(got, half as usize) };
+                }
+                break;
+            }
+            mapped.push(at);
+        }
+        let mut line = format!("  memfd halves mapped at 0x{base:x} (SVM), MAP_USER_MEM: ");
+        if mapped.len() == 2 {
+            // SAFETY: inside the two maps.
+            unsafe { std::ptr::write_bytes(base as *mut u8, 0, USERADDR_BYTES as usize) };
+            let mut parts = Vec::new();
+            for (flags, fname) in [
+                (K_USE_CPU_MAP | K_IOCOHERENT | K_WB, "cpu-map, io-coherent, cached"),
+                (K_USE_CPU_MAP | K_IOCOHERENT, "cpu-map, io-coherent"),
+                (K_USE_CPU_MAP, "cpu-map"),
+            ] {
+                let mut req = KMapUserMem {
+                    fd: -1,
+                    len: USERADDR_BYTES,
+                    hostptr: base,
+                    memtype: 2, // KGSL_USER_MEM_TYPE_ADDR
+                    flags: flags as u32,
+                    ..Default::default()
+                };
+                match ioctl(kgsl, K_MAP_USER_MEM, &mut req) {
+                    Err(e) => parts.push(format!("{fname}: {}", why(&e))),
+                    Ok(()) => {
+                        let gpu = req.gpuaddr;
+                        let r = useraddr_gpu(kgsl, gpu, base as *mut u8, flags & K_IOCOHERENT == 0);
+                        let same = gpu == base;
+                        any |= same && r.starts_with("PASS");
+                        parts.push(format!(
+                            "{fname}: GPU address 0x{gpu:x} ({}), GPU write and copy {r}",
+                            if same { "= the CPU's" } else { "not the CPU's" }
+                        ));
+                        let mut g = gpu;
+                        let _ = ioctl(kgsl, K_SHAREDMEM_FREE, &mut g);
+                    }
+                }
+            }
+            line += &parts.join("; ");
+        } else {
+            line += &format!("FAIL mmap there: {}", why(&io::Error::last_os_error()));
+        }
+        for at in mapped {
+            // SAFETY: the maps made above.
+            unsafe { libc::munmap(at as *mut libc::c_void, half as usize) };
+        }
+        println!("{line}");
+    }
+    any && useraddr_cycles(kgsl, fd.as_fd())
+}
+
+/// What the renderer would do per guest buffer, again and again, on memory KGSL does not keep coherent: the memfd's
+/// halves mapped at an SVM address in the other order, imported with cpu-map, every cache line of it cleaned and
+/// invalidated before the submit (what the guest's CPU wrote reaches memory) and after it (the CPU then reads what the
+/// GPU wrote), the GPU's write and copy checked, freed. The import and free, and the cache maintenance, timed alone.
+const USERADDR_CYCLES: u32 = 200;
+fn useraddr_cycles(kgsl: BorrowedFd<'_>, fd: BorrowedFd<'_>) -> bool {
+    let base = 0x3c_0000_0000u64;
+    let half = USERADDR_BYTES / 2;
+    let mut ok = 0u32;
+    let mut first_fail = None;
+    let mut ioctl_us = 0u128;
+    let mut maint_us = 0u128;
+    let civac_all = |p: u64| {
+        let t = Instant::now();
+        cache_clean_invalidate_range(p as *const u8, USERADDR_BYTES as usize);
+        t.elapsed().as_micros()
+    };
+    for i in 0..USERADDR_CYCLES {
+        let mut mapped = 0;
+        for (at, offset) in [(base, half as i64), (base + half, 0i64)] {
+            // SAFETY: a fixed map that never replaces one; unmapped below.
+            let got = unsafe {
+                libc::mmap(
+                    at as *mut libc::c_void,
+                    half as usize,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED | MAP_FIXED_NOREPLACE,
+                    fd.as_raw_fd(),
+                    offset,
+                )
+            };
+            if got as u64 != at {
+                if got != libc::MAP_FAILED {
+                    // SAFETY: placed elsewhere: undone.
+                    unsafe { libc::munmap(got, half as usize) };
+                }
+                break;
+            }
+            mapped += 1;
+        }
+        let r = if mapped != 2 {
+            format!("mmap: {}", why(&io::Error::last_os_error()))
+        } else {
+            let t = Instant::now();
+            let mut req = KMapUserMem {
+                fd: -1,
+                len: USERADDR_BYTES,
+                hostptr: base,
+                memtype: 2, // KGSL_USER_MEM_TYPE_ADDR
+                flags: K_USE_CPU_MAP as u32,
+                ..Default::default()
+            };
+            match ioctl(kgsl, K_MAP_USER_MEM, &mut req) {
+                Err(e) => format!("MAP_USER_MEM: {}", why(&e)),
+                Ok(()) => {
+                    ioctl_us += t.elapsed().as_micros();
+                    maint_us += civac_all(base);
+                    let r = useraddr_gpu(kgsl, req.gpuaddr, base as *mut u8, true);
+                    maint_us += civac_all(base);
+                    let t = Instant::now();
+                    let mut g = req.gpuaddr;
+                    let _ = ioctl(kgsl, K_SHAREDMEM_FREE, &mut g);
+                    ioctl_us += t.elapsed().as_micros();
+                    r
+                }
+            }
+        };
+        for k in 0..mapped {
+            // SAFETY: the maps made above.
+            unsafe { libc::munmap((base + k * half) as *mut libc::c_void, half as usize) };
+        }
+        if r.starts_with("PASS") {
+            ok += 1;
+        } else {
+            first_fail.get_or_insert(format!("cycle {}: {r}", i + 1));
+        }
+    }
+    let n = u128::from(USERADDR_CYCLES);
+    let per_pass = maint_us / (2 * n);
+    println!(
+        "  {ok} of {USERADDR_CYCLES} cycles of a {} MiB memfd mapped at 0x{base:x} in two halves, imported with cpu-map, \
+         its cache lines cleaned and invalidated before and after the GPU's write and copy, freed: {}; the import and \
+         free {} us each pair; one clean and invalidate of the {} MiB {} us ({} us for 210 MiB){}",
+        USERADDR_BYTES >> 20,
+        if ok == USERADDR_CYCLES { "PASS" } else { "FAIL" },
+        ioctl_us / n,
+        USERADDR_BYTES >> 20,
+        per_pass,
+        per_pass * 210 / u128::from(USERADDR_BYTES >> 20),
+        first_fail.map_or(String::new(), |f| format!(" (first failure: {f})"))
+    );
+    ok == USERADDR_CYCLES
+}
+
+fn useraddr() -> bool {
+    println!("useraddr: user memory imported into KGSL by address (anonymous as a control, then the memfd)");
+    match in_child(useraddr_child, 0) {
+        0 => {
+            println!(
+                "useraddr: PASS: a memfd imports by address (MAP_USER_MEM), also mapped at an SVM address with the GPU's \
+                 address the CPU's, and the GPU writes it"
+            );
+            false
+        }
+        5 => {
+            println!(
+                "useraddr: PASS for a memfd at an address KGSL picks (MAP_USER_MEM); not at an SVM address (cpu-map)"
+            );
+            false
+        }
+        4 => {
+            println!(
+                "useraddr: FAIL for the memfd: anonymous memory imports by address (the call is right), a memfd does not"
+            );
+            true
+        }
+        3 => {
+            println!("useraddr: FAIL: no KGSL device");
+            true
+        }
+        _ => {
+            println!("useraddr: FAIL: no memory imports by address, not even anonymous (the lines above)");
+            true
+        }
+    }
+}
+
 fn blobs() -> bool {
     println!(
         "blobs: each GPU buffer a whole /dev/dma_heap/system buffer, bound into a VBO at child offset 0 (no udmabuf)"
@@ -1983,9 +2465,9 @@ fn heap(import_ranges: bool) -> bool {
         }
         6 => {
             println!(
-                "heap: FAIL: no zero-copy route to the guest's RAM: a heap import binds only (length - child_offset) \
-                 of a range, a KGSL object maps only whole (not a task's single page), and KGSL refuses the memfd by \
-                 address; only buffers that are the GPU's own memory, bound whole, work (the lines above)"
+                "heap: FAIL: no zero-copy route here: a heap import binds only (length - child_offset) of a range, a \
+                 KGSL object maps only whole (not a task's single page), and GPUOBJ_IMPORT refuses the memfd by \
+                 address (the lines above); `gpuctl useraddr` tries MAP_USER_MEM, which takes it"
             );
             true
         }
@@ -2522,6 +3004,11 @@ fn main() {
     if what == "addon" {
         std::process::exit(addon(&args[2..]));
     }
+    if what == "useraddr" {
+        let bad = useraddr();
+        println!("{}", if bad { "FAILED at: useraddr" } else { "ok" });
+        std::process::exit(bad as i32);
+    }
     if what == "blobs" {
         let bad = blobs();
         println!("{}", if bad { "FAILED at: blobs" } else { "ok" });
@@ -2534,7 +3021,7 @@ fn main() {
     }
     let all = what == "all";
     if !all && !["nodes", "routes", "probe", "submit", "large"].contains(&what) {
-        eprintln!("usage: gpuctl [nodes|routes|probe|submit|large] [-v]\n       gpuctl amdgpu [NODE] [-v]\n       gpuctl addon FILE [BUILD]\n       gpuctl heap [--import-ranges]\n       gpuctl blobs");
+        eprintln!("usage: gpuctl [nodes|routes|probe|submit|large] [-v]\n       gpuctl amdgpu [NODE] [-v]\n       gpuctl addon FILE [BUILD]\n       gpuctl heap [--import-ranges]\n       gpuctl blobs\n       gpuctl useraddr");
         std::process::exit(2);
     }
     if all || what == "nodes" {

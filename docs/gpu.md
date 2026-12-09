@@ -1227,6 +1227,7 @@ adb shell su -c 'chmod 755 /data/local/tmp/gpuctl; /data/local/tmp/gpuctl'      
 adb shell su -c '/data/local/tmp/gpuctl routes'                                   # one step alone: nodes|routes|probe|submit|large
 adb shell su -c '/data/local/tmp/gpuctl heap'                                     # no udmabuf (Galaxy S23); --import-ranges can panic an S23
 adb shell su -c '/data/local/tmp/gpuctl blobs'                                    # no udmabuf: each GPU buffer a whole heap buffer (the host-blob route)
+adb shell su -c '/data/local/tmp/gpuctl useraddr'                                 # user memory and the memfd by address (MAP_USER_MEM), the SVM model
 adb shell su -c '/data/local/tmp/gpuctl submit -v'                                # with drm2kgsl's own log lines
 ```
 
@@ -1287,13 +1288,13 @@ runs the amdgpu renderer's self-test instead (not part of the run of all): the s
     822 ms in one object. A 4 KiB bind and unbind: 23 us the pair on the import, 7 us on KGSL's own object.
   - But **a KGSL object maps only whole**: a 4 KiB map of its first page fails with `ERANGE`, of its second page with
     `EINVAL`. The guest's tasks map single pages of the RAM at their offsets, so KGSL objects cannot be the guest's RAM.
-  - **The memfd RAM imported by address is refused** (`EINVAL`, IO-coherent, without `USE_CPU_MAP`, through a second
-    view whose descriptor is closed). The cause is a guess: this KGSL takes only anonymous memory by address.
+  - The memfd RAM imported by address through `GPUOBJ_IMPORT` fails (`EINVAL`). **That was the call, not the memfd**:
+    `gpuctl useraddr` (below) shows `GPUOBJ_IMPORT` by address failing for anonymous memory too, and the older
+    `MAP_USER_MEM` taking the memfd.
   - The kernel has no udmabuf to load either (`# CONFIG_UDMABUF is not set` in `/proc/config.gz`, 5.15).
-  - So **there is no zero-copy route to the guest's RAM on the S23**. What does work is memory that is the GPU's own
-    (a KGSL object, or a heap buffer bound whole at child offset 0): the remaining route turns the direction around,
-    each guest GPU buffer allocated as such memory and mapped into the guest outside its RAM (virtio-gpu host blobs).
-    Not designed or built yet; xnuhost's tasks map only the RAM memfd today.
+  - So, on 2026-12-09 before `gpuctl useraddr`, the conclusion was "no zero-copy route to the guest's RAM", and the
+    host-blob route below (each guest GPU buffer allocated as the GPU's own memory and mapped into the guest outside
+    its RAM) the only one left. `gpuctl useraddr` reopened the route to the RAM itself.
 - `gpuctl blobs` (not part of the run of all; 2026-12-09) checks the pieces of that host-blob route: each GPU buffer
   a whole `/dev/dma_heap/system` buffer, imported into KGSL and bound into a VBO at child offset 0 only (the import
   bug and the panic are at other offsets). Whether one page of a heap buffer maps alone at its offset and is the same
@@ -1307,6 +1308,30 @@ runs the amdgpu renderer's self-test instead (not part of the run of all): the s
   buffer, the same memory as the whole map); 50 of 50 rounds pass in about 1.6 s each run; a whole 16 MiB bind and
   unbind costs 0.35-1.1 ms the pair; no GPU fault in `dmesg`, no reboot. So the host-blob route's memory works on this
   kernel. What it still needs is written in [s23.md](s23.md) ("The zero-copy route without udmabuf").
+- `gpuctl useraddr` (not part of the run of all; 2026-12-09) imports user memory into KGSL by address, with a control:
+  anonymous private and shared memory, a memfd mapped through a second open closed at once, and a memfd mapped with
+  its descriptor open; each through `GPUOBJ_IMPORT` (type `ADDR`) and the older `IOCTL_KGSL_MAP_USER_MEM` (0x15, with
+  the length given), with no flag, io-coherent and cached, cpu-map, and all three. Each import is checked by a GPU
+  write of its first and last page and a copy of a CPU-written word, read back by the CPU (through the memfd's own
+  map); an import that is not io-coherent gets its lines cleaned before the submit (`dc civac`, which Linux lets EL0
+  run), and a failed read is tried again after a clean and invalidate. Then the SVM renderer's model: the memfd's two
+  halves mapped in the other order (as a guest buffer's pages lie in the RAM) at a fixed address of KGSL's SVM range
+  (`0x40000000`, `0x1000000000`, `0x3c00000000`), imported with `MAP_USER_MEM` and cpu-map; and 200 cycles of that at
+  `0x3c00000000`, every cache line of the 16 MiB cleaned and invalidated before and after the GPU's work, timed. The
+  last line is `useraddr: PASS ...` then `ok`, or `FAILED at: useraddr`.
+
+  **On the S23 (2026-12-09)**: `useraddr: PASS`.
+  - `GPUOBJ_IMPORT` by address: `EINVAL` for every memory and every flag, anonymous memory too.
+  - `MAP_USER_MEM`: every memory imports (the memfd with its descriptor open too), and the GPU's write and copy are
+    seen by the CPU. Without cpu-map KGSL picks the GPU address; with cpu-map an address outside the SVM range is
+    `ENOMEM`, and inside it the GPU's address is the CPU's (`0x40000000`, `0x1000000000`, `0x3c00000000`).
+  - **Not coherent**: with io-coherent (and with io-coherent and cached) and no cache maintenance, the CPU's dirty
+    lines overwrite what the GPU wrote (`read 0x0` even after a clean). With the lines cleaned and invalidated before
+    and after the GPU's work, 200 of 200 cycles pass.
+  - Costs: an import and free of 16 MiB about 2.9 ms; one clean and invalidate of 16 MiB 287 us on one thread
+    (about 3.8 ms for 210 MiB, the fifth boot's scan per submit; a barrier per line instead of one per range: 32 ms).
+  - So the SVM renderer could map each guest buffer's own pages at its GPU address and import them, with no copy and
+    no scan: a cache clean and invalidate of the buffers before each submit and after its fence instead. Not built.
 - `gpuctl probe` opens KGSL through drm2kgsl and prints the capset a guest would get (expect chip `0x43051400`, the
   Adreno 750, and on this phone `GPU addresses 0x4000000000 + 192 GiB`, not 256).
 - `gpuctl submit` does what one guest context does: the context, its response buffer from the pool, `GET_PARAM`
