@@ -71,12 +71,35 @@ fn current_place_mask(vcpu: usize) -> u64 {
     PLACEMENT.get().filter(|p| vcpu < p.plan.nvcpu()).map_or(0, |p| place_mask(p, vcpu))
 }
 
+/// Sets `mask` through `set`; when the kernel refuses it, `wide` (the vCPU's plan mask: every core of its kind). A
+/// one-core pin on a core Qualcomm's `core_ctl` has paused at that moment is refused (`EINVAL`), and the thread then
+/// keeps the mask it inherited: on the Galaxy S23 (2026-12-09, ONEIOS_CPU_PIN_CORE_CTL=1) vCPUs 1 and 5 stayed on
+/// host CPU 0 beside vCPU 0, each waiting 71% of its time for that core, and the boot crawled. Err(the pin's error,
+/// whether `wide` stands instead).
+fn affinity_or_wide(
+    mut set: impl FnMut(u64) -> std::io::Result<()>,
+    mask: u64,
+    wide: u64,
+) -> Result<(), (std::io::Error, bool)> {
+    match set(mask) {
+        Ok(()) => Ok(()),
+        Err(e) => Err((e, wide != 0 && wide != mask && set(wide).is_ok())),
+    }
+}
+
 fn place(tid: i32, vcpu: usize) {
     let Some(p) = PLACEMENT.get().filter(|p| vcpu < p.plan.nvcpu()) else { return };
     let mask = place_mask(p, vcpu);
-    if let Err(e) = bcpu::set_affinity(tid, mask) {
+    let wide = p.plan.v[vcpu].affinity();
+    if let Err((e, widened)) = affinity_or_wide(|m| bcpu::set_affinity(tid, m), mask, wide) {
         if tid == 0 {
-            loge!("cpu: vCPU {} on host CPUs {:#x}: {}", vcpu, mask, xh_core::sys::error_text(&e));
+            loge!(
+                "cpu: vCPU {} on host CPUs {:#x}: {}{}",
+                vcpu,
+                mask,
+                xh_core::sys::error_text(&e),
+                if widened { format!("; on its kind's cores {wide:#x} instead") } else { String::new() }
+            );
         }
     }
     // A vCPU thread starting while a thermal-cap-uclamp-max ceiling already stands inherits the ceiling at once.
@@ -1387,11 +1410,60 @@ pub fn request_shutdown() -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_for_own_uclamp, motion_interval_ns, resolve_oslog_path_from, vcpu_ceiling_setattr,
+        affinity_or_wide, clamp_for_own_uclamp, motion_interval_ns, resolve_oslog_path_from, vcpu_ceiling_setattr,
         SCHED_FLAG_UCLAMP_BOTH, SCHED_FLAG_UCLAMP_MAX,
     };
     use crate::cpu;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_refused_one_core_pin_falls_back_to_the_kinds_cores() {
+        // The kernel refuses a pin to a paused core (EINVAL) and takes the cluster's mask.
+        let mut tried = Vec::new();
+        let r = affinity_or_wide(
+            |m| {
+                tried.push(m);
+                if m == 0x80 {
+                    Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+                } else {
+                    Ok(())
+                }
+            },
+            0x80,
+            0xf8,
+        );
+        let (e, widened) = r.expect_err("the pin is refused");
+        assert_eq!(e.raw_os_error(), Some(libc::EINVAL));
+        assert!(widened);
+        assert_eq!(tried, [0x80, 0xf8]);
+        // A pin that works sets nothing else.
+        let mut tried = Vec::new();
+        assert!(affinity_or_wide(
+            |m| {
+                tried.push(m);
+                Ok(())
+            },
+            0x40,
+            0xf8
+        )
+        .is_ok());
+        assert_eq!(tried, [0x40]);
+        // No wider mask (or the same one): no second try.
+        let mut n = 0;
+        let r = affinity_or_wide(
+            |_| {
+                n += 1;
+                Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+            },
+            0xf8,
+            0xf8,
+        );
+        assert!(matches!(r, Err((_, false))));
+        assert_eq!(n, 1);
+        // The wider mask refused too: reported as not widened.
+        let r = affinity_or_wide(|_| Err(std::io::Error::from_raw_os_error(libc::EINVAL)), 0x80, 0xf8);
+        assert!(matches!(r, Err((_, false))));
+    }
 
     #[test]
     fn thermal_ceiling_uclamp_helpers() {

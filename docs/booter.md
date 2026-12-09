@@ -1194,6 +1194,12 @@ store of a word in the shared trap page and, when the other side sleeps, a futex
   (no Qualcomm `core_ctl` on Exynos), and `galaxy-s25-ultra` also keeps `ONEIOS_CPU_ALL_P=1`. Explicit opt-out via
   `cpu-fast-first=0` / `cpu-pin-core-ctl=0` or `ONEIOS_CPU_FAST_FIRST=0` / `ONEIOS_CPU_PIN_CORE_CTL=0` overrides the
   device default cleanly.
+  A one-core pin the kernel refuses (a core `core_ctl` has paused at that moment: `EINVAL`) falls back to the vCPU's
+  plan mask, every core of its kind (`affinity_or_wide` in `session/bridges.rs`, host-tested), and the error line
+  ends `; on its kind's cores 0x... instead`. Before 2026-12-09 the thread kept the mask it inherited: on the Galaxy
+  S23 vCPUs 1 and 5 (pins to host CPUs 7 and 6 refused) stayed on host CPU 0 beside vCPU 0, each waiting 71% of its
+  time for that core (`perf: cpuN ... waited for a host CPU 71%`), and the first GPU submission came at +294 s
+  instead of +68 s.
 - **Wakes only for a sleeper.** Each side says when it sleeps (`host_sleeping`, `task_sleeping` in the trap page) and
   the other side issues `FUTEX_WAKE` only then (`runtime/abi/src/stub.rs` has the rule and its barriers).
 - **`map-defer` (default 1).** `task_map` puts the map in the task's queue (up to 256) and returns. The queue goes with
