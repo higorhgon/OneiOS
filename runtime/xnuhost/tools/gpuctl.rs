@@ -27,6 +27,11 @@
 //!                     memfd RAM imported by address; what one bind and unbind cost. PASS when one of them can be the
 //!                     guest's RAM. The import's ranges at child offsets that are not 0 run only with --import-ranges:
 //!                     on the Galaxy S23 they can panic the kernel (kgsl_iopgtbl_map_child, 2026-12-09)
+//!   gpuctl blobs      (not in the run of all) the host-blob route for a kernel without udmabuf: each GPU buffer a
+//!                     whole /dev/dma_heap/system buffer. Whether one page of a heap buffer maps alone (the guest's tasks
+//!                     map page by page); 50 rounds of 6 buffers (4 KiB to 64 MiB) imported whole, bound into a VBO at
+//!                     child offset 0, their first and last pages written and a word copied between two by the GPU, read
+//!                     back by the CPU, unbound and freed; what a whole 16 MiB bind and unbind cost (300 pairs)
 //! It stands where virtio_gpu.rs stands in xnuhost: the same renderer (gpu3d_kgsl.rs), a memfd of its own as the guest's
 //! RAM. Each step prints what it found; the last line is "ok" or the step that failed and why. Nothing is left behind:
 //! the KGSL contexts and the memory go with the process.
@@ -1586,6 +1591,381 @@ fn heap_gpu(kgsl: BorrowedFd<'_>, buf: BorrowedFd<'_>, cpu: *mut u8, base: u64, 
     ok
 }
 
+// ---- blobs: each GPU buffer a whole dma-heap buffer (the host-blob route without udmabuf) ----------------------------
+// With no zero-copy route to the guest's RAM on the S23 (`gpuctl heap`), the route left gives each guest GPU buffer
+// memory of its own: a /dev/dma_heap/system buffer, imported into KGSL whole and bound into the VBO at child offset 0
+// (the import's bind at other offsets maps wrong and can panic the kernel), mapped by the guest's tasks page by page.
+// This step checks that on the phone, many times over, before any of it is built.
+const BLOB_SIZES: [u64; 6] = [4096, 64 << 10, 1 << 20, 4 << 20, 16 << 20, 64 << 20];
+const BLOB_ROUNDS: u32 = 50;
+const BLOB_PAIRS: u32 = 300;
+/// Each buffer's place in the VBO: its index times this (more than the largest buffer).
+const BLOB_SLOT: u64 = 128 << 20;
+
+/// One buffer of a round: the dma-buf, the CPU's map of all of it, KGSL's object of it.
+struct Blob {
+    fd: OwnedFd,
+    cpu: *mut u8,
+    size: u64,
+    id: u32,
+}
+
+impl Blob {
+    /// A heap buffer of `size`, mapped and imported. Err(what failed).
+    fn new(kgsl: BorrowedFd<'_>, size: u64) -> Result<Blob, String> {
+        let fd = a_heap("/dev/dma_heap/system", size).map_err(|e| format!("a {size}-byte heap buffer: {}", why(&e)))?;
+        // SAFETY: a shared map of the whole dma-buf; unmapped in drop.
+        let cpu = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        if cpu == libc::MAP_FAILED {
+            return Err(format!("mmap of a {size}-byte buffer: {}", why(&io::Error::last_os_error())));
+        }
+        let mut b = Blob { fd, cpu: cpu as *mut u8, size, id: 0 };
+        b.id =
+            k_import(kgsl, b.fd.as_fd()).map_err(|e| format!("GPUOBJ_IMPORT of a {size}-byte buffer: {}", why(&e)))?;
+        Ok(b)
+    }
+
+    fn write(&self, at: u64, v: u32) {
+        assert!(at + 4 <= self.size);
+        dmabuf_sync(self.fd.as_fd(), false);
+        // SAFETY: inside the map (checked above).
+        unsafe { (self.cpu.add(at as usize) as *mut u32).write_volatile(v) };
+        dmabuf_sync(self.fd.as_fd(), true);
+    }
+
+    fn read(&self, at: u64) -> u32 {
+        assert!(at + 4 <= self.size);
+        dmabuf_sync(self.fd.as_fd(), false);
+        // SAFETY: inside the map (checked above).
+        let v = unsafe { (self.cpu.add(at as usize) as *const u32).read_volatile() };
+        dmabuf_sync(self.fd.as_fd(), true);
+        v
+    }
+}
+
+impl Drop for Blob {
+    fn drop(&mut self) {
+        // SAFETY: the map made in new.
+        unsafe { libc::munmap(self.cpu as *mut libc::c_void, self.size as usize) };
+    }
+}
+
+/// Runs `words` (PM4) as one command buffer on a context of its own and waits for it (2 s). Err(what failed).
+fn run_ib(kgsl: BorrowedFd<'_>, words: &[u32]) -> Result<(), String> {
+    let bytes = (words.len() * 4).next_multiple_of(4096) as u64;
+    let mut a = KAlloc { size: bytes, ..Default::default() };
+    ioctl(kgsl, K_ALLOC, &mut a).map_err(|e| format!("the command buffer (GPUOBJ_ALLOC): {}", why(&e)))?;
+    let mut info = KInfo { id: a.id, ..Default::default() };
+    let _ = ioctl(kgsl, K_INFO, &mut info);
+    // SAFETY: KGSL's object at its id; unmapped below.
+    let ib = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            bytes as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            kgsl.as_raw_fd(),
+            (i64::from(a.id)) << 12,
+        )
+    };
+    if ib == libc::MAP_FAILED {
+        let e = io::Error::last_os_error();
+        k_release(kgsl, a.id);
+        return Err(format!("mmap of the command buffer: {}", why(&e)));
+    }
+    // SAFETY: inside the map (bytes >= the words).
+    unsafe {
+        for (i, &w) in words.iter().enumerate() {
+            (ib as *mut u32).add(i).write_volatile(w);
+        }
+    }
+    let r;
+    let mut ctxt = KDrawCtxtCreate { flags: 0x0000_0001 | 0x0000_0002 | 0x0000_0010, drawctxt_id: 0 };
+    match ioctl(kgsl, K_DRAWCTXT_CREATE, &mut ctxt) {
+        Err(e) => r = Err(format!("DRAWCTXT_CREATE: {}", why(&e))),
+        Ok(()) => {
+            let mut cmd =
+                KCmdObj { offset: 0, gpuaddr: info.gpuaddr, size: (words.len() * 4) as u64, flags: 1, id: a.id };
+            let mut g = KGpuCmd {
+                cmdlist: &mut cmd as *mut KCmdObj as u64,
+                cmdsize: std::mem::size_of::<KCmdObj>() as u32,
+                numcmds: 1,
+                context_id: ctxt.drawctxt_id,
+                ..Default::default()
+            };
+            r = match ioctl(kgsl, K_GPU_COMMAND, &mut g) {
+                Err(e) => Err(format!("GPU_COMMAND: {}", why(&e))),
+                Ok(()) => {
+                    let mut w = KWaitTs { context_id: ctxt.drawctxt_id, timestamp: g.timestamp, timeout: 2000 };
+                    ioctl(kgsl, K_WAIT_TS, &mut w).map_err(|e| format!("WAIT_TS: {}", why(&e)))
+                }
+            };
+            let mut d = KDrawCtxtDestroy { drawctxt_id: ctxt.drawctxt_id };
+            let _ = ioctl(kgsl, K_DRAWCTXT_DESTROY, &mut d);
+        }
+    }
+    // SAFETY: the map made above.
+    unsafe { libc::munmap(ib, bytes as usize) };
+    k_release(kgsl, a.id);
+    r
+}
+
+/// One whole buffer bound (op 1) or unbound (op 2) at `target_offset` of the VBO, child offset 0.
+fn bind_whole(kgsl: BorrowedFd<'_>, vbo: u32, child: u32, target_offset: u64, length: u64, op: u32) -> io::Result<()> {
+    let mut range = KRange { child_offset: 0, target_offset, length, child_id: child, op };
+    let mut b = KRanges {
+        ranges: &mut range as *mut KRange as u64,
+        nents: 1,
+        size: std::mem::size_of::<KRange>() as u32,
+        id: vbo,
+        ..Default::default()
+    };
+    ioctl(kgsl, K_BIND, &mut b)
+}
+
+/// Whether one page of a heap buffer maps alone at its offset (the guest's tasks map memory page by page), and is the
+/// same memory as the whole buffer's map.
+fn blobs_page_map() -> bool {
+    let size = 1u64 << 20;
+    let fd = match a_heap("/dev/dma_heap/system", size) {
+        Ok(fd) => fd,
+        Err(e) => {
+            println!("  FAIL a 1 MiB heap buffer: {}", why(&e));
+            return false;
+        }
+    };
+    let map = |len: u64, off: u64| {
+        // SAFETY: a shared map of [off, off + len) of the dma-buf; unmapped below.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                off as i64,
+            )
+        };
+        (p != libc::MAP_FAILED).then_some(p as *mut u32).ok_or_else(io::Error::last_os_error)
+    };
+    let whole = match map(size, 0) {
+        Ok(p) => p,
+        Err(e) => {
+            println!("  FAIL mmap of the whole 1 MiB buffer: {}", why(&e));
+            return false;
+        }
+    };
+    let mut ok = true;
+    for (what, off) in [("its second page", 4096u64), ("its last page", size - 4096)] {
+        match map(4096, off) {
+            Err(e) => {
+                println!("  a map of {what} alone of a heap buffer: FAIL {}", why(&e));
+                ok = false;
+            }
+            Ok(page) => {
+                let v = 0x5a5a_0000 | (off >> 12) as u32;
+                dmabuf_sync(fd.as_fd(), false);
+                // SAFETY: word 8 of the page's map, and the same word of the whole map.
+                let got = unsafe {
+                    page.add(8).write_volatile(v);
+                    whole.add((off / 4) as usize + 8).read_volatile()
+                };
+                dmabuf_sync(fd.as_fd(), true);
+                let same = got == v;
+                println!(
+                    "  a map of {what} alone of a heap buffer: {}",
+                    if same {
+                        "PASS, the same memory as the whole map's".to_owned()
+                    } else {
+                        format!("FAIL (0x{got:x})")
+                    }
+                );
+                ok &= same;
+                // SAFETY: the map made above.
+                unsafe { libc::munmap(page as *mut libc::c_void, 4096) };
+            }
+        }
+    }
+    // SAFETY: the map made above.
+    unsafe { libc::munmap(whole as *mut libc::c_void, size as usize) };
+    ok
+}
+
+/// One round: a buffer of each of BLOB_SIZES, each imported whole and bound at child offset 0 at its slot; the GPU
+/// writes the first and the last page of each and copies a CPU-written word from the first buffer to the last one's
+/// last page; the CPU reads all of it back; all unbound and freed. Err(what failed).
+fn blobs_round(kgsl: BorrowedFd<'_>, vbo: u32, base: u64, round: u32) -> Result<(), String> {
+    const SEEDED: u32 = 0x00c0_ffee;
+    let mut blobs = Vec::new();
+    for size in BLOB_SIZES {
+        blobs.push(Blob::new(kgsl, size)?);
+    }
+    let mut bound = Vec::new();
+    let mut r = Ok(());
+    for (i, b) in blobs.iter().enumerate() {
+        let to = i as u64 * BLOB_SLOT;
+        match bind_whole(kgsl, vbo, b.id, to, b.size, 1) {
+            Ok(()) => bound.push((b.id, to, b.size)),
+            Err(e) => {
+                r = Err(format!("bind of the whole {}-byte buffer at VBO+{} MiB: {}", b.size, to >> 20, why(&e)));
+                break;
+            }
+        }
+    }
+    let tag = |i: usize, last: bool| 0xb000_0000 | (round << 8) | ((i as u32) << 1) | u32::from(last);
+    let first = &blobs[0];
+    let lastb = &blobs[blobs.len() - 1];
+    let copy_to = lastb.size - 512;
+    if r.is_ok() {
+        for b in &blobs {
+            b.write(64, 0);
+            b.write(b.size - 4096 + 128, 0);
+        }
+        first.write(256, SEEDED ^ round);
+        lastb.write(copy_to, 0);
+        let mut words = Vec::new();
+        for (i, b) in blobs.iter().enumerate() {
+            let at = base + i as u64 * BLOB_SLOT;
+            for (off, last) in [(64u64, false), (b.size - 4096 + 128, true)] {
+                let gpu = at + off;
+                words.extend([pkt7(0x3d, 3), gpu as u32, (gpu >> 32) as u32, tag(i, last)]);
+            }
+        }
+        let (src, dst) = (base + 256, base + (blobs.len() as u64 - 1) * BLOB_SLOT + copy_to);
+        words.extend([pkt7(0x73, 5), 0, dst as u32, (dst >> 32) as u32, src as u32, (src >> 32) as u32]);
+        words.push(pkt7(0x10, 0));
+        r = run_ib(kgsl, &words);
+        if r.is_ok() {
+            'check: for (i, b) in blobs.iter().enumerate() {
+                for (off, last) in [(64u64, false), (b.size - 4096 + 128, true)] {
+                    let got = b.read(off);
+                    if got != tag(i, last) {
+                        r = Err(format!(
+                            "the GPU's write at +{off} of the {}-byte buffer: read 0x{got:x}, want 0x{:x}",
+                            b.size,
+                            tag(i, last)
+                        ));
+                        break 'check;
+                    }
+                }
+            }
+        }
+        if r.is_ok() {
+            let got = lastb.read(copy_to);
+            if got != SEEDED ^ round {
+                r = Err(format!("the GPU's copy between buffers: read 0x{got:x}, want 0x{:x}", SEEDED ^ round));
+            }
+        }
+    }
+    for &(id, to, len) in &bound {
+        if let Err(e) = bind_whole(kgsl, vbo, id, to, len, 2) {
+            r = r.and(Err(format!("unbind at VBO+{} MiB: {}", to >> 20, why(&e))));
+        }
+    }
+    for b in &blobs {
+        k_release(kgsl, b.id);
+    }
+    r
+}
+
+fn blobs_child(_: u64) -> i32 {
+    let kgsl = match open("/dev/kgsl-3d0", true) {
+        Ok(fd) => fd,
+        Err(e) => {
+            println!("  /dev/kgsl-3d0: {}", error_text(&e));
+            return 3;
+        }
+    };
+    let kgsl = kgsl.as_fd();
+    let pages = blobs_page_map();
+    let (vbo, base) = match k_vbo(kgsl, 1 << 30, 0) {
+        Ok(v) => v,
+        Err(e) => {
+            println!("  FAIL a 1 GiB VBO: {}", why(&e));
+            return 1;
+        }
+    };
+    let t = Instant::now();
+    let mut rounds_ok = 0;
+    for round in 0..BLOB_ROUNDS {
+        if let Err(e) = blobs_round(kgsl, vbo, base, round) {
+            println!("  FAIL round {} of {BLOB_ROUNDS}: {e}", round + 1);
+            break;
+        }
+        rounds_ok += 1;
+    }
+    println!(
+        "  {rounds_ok} of {BLOB_ROUNDS} rounds of {} buffers (4 KiB to 64 MiB) imported whole, bound at child offset 0, \
+         their first and last pages written and one word copied by the GPU, read back by the CPU: {} ({} ms)",
+        BLOB_SIZES.len(),
+        if rounds_ok == BLOB_ROUNDS { "PASS" } else { "FAIL" },
+        t.elapsed().as_millis()
+    );
+    // What a whole buffer's bind and unbind cost (each guest buffer's creation and end would pay it once).
+    let mut cost_ok = false;
+    match Blob::new(kgsl, 16 << 20) {
+        Err(e) => println!("  FAIL the bind cost's 16 MiB buffer: {e}"),
+        Ok(b) => {
+            let t = Instant::now();
+            let mut first_error = None;
+            let mut pairs = 0u32;
+            'pairs: for _ in 0..BLOB_PAIRS {
+                for op in [1, 2] {
+                    if let Err(e) = bind_whole(kgsl, vbo, b.id, 0, b.size, op) {
+                        first_error = Some(format!("op {op} at pair {}: {}", pairs + 1, why(&e)));
+                        break 'pairs;
+                    }
+                }
+                pairs += 1;
+            }
+            println!(
+                "  a whole 16 MiB buffer bound and unbound {pairs} times: {} us each pair{}",
+                t.elapsed().as_micros() / u128::from(pairs.max(1)),
+                if let Some(e) = &first_error { format!(" (FAIL {e})") } else { String::new() }
+            );
+            cost_ok = first_error.is_none();
+            k_release(kgsl, b.id);
+        }
+    }
+    k_release(kgsl, vbo);
+    if pages && rounds_ok == BLOB_ROUNDS && cost_ok {
+        0
+    } else {
+        1
+    }
+}
+
+fn blobs() -> bool {
+    println!(
+        "blobs: each GPU buffer a whole /dev/dma_heap/system buffer, bound into a VBO at child offset 0 (no udmabuf)"
+    );
+    match in_child(blobs_child, 0) {
+        0 => {
+            println!(
+                "blobs: PASS: heap buffers bound whole at child offset 0 work, again and again, and map page by page"
+            );
+            false
+        }
+        3 => {
+            println!("blobs: FAIL: no KGSL device");
+            true
+        }
+        _ => {
+            println!("blobs: FAIL (the line above says which piece)");
+            true
+        }
+    }
+}
+
 fn heap(import_ranges: bool) -> bool {
     println!("heap: the guest's RAM as a /dev/dma_heap/system buffer, ranges of it bound into a VBO (no udmabuf)");
     match in_child(heap_child, u64::from(import_ranges)) {
@@ -2142,6 +2522,11 @@ fn main() {
     if what == "addon" {
         std::process::exit(addon(&args[2..]));
     }
+    if what == "blobs" {
+        let bad = blobs();
+        println!("{}", if bad { "FAILED at: blobs" } else { "ok" });
+        std::process::exit(bad as i32);
+    }
     if what == "heap" {
         let bad = heap(args.get(2).is_some_and(|a| a == "--import-ranges"));
         println!("{}", if bad { "FAILED at: heap" } else { "ok" });
@@ -2149,7 +2534,7 @@ fn main() {
     }
     let all = what == "all";
     if !all && !["nodes", "routes", "probe", "submit", "large"].contains(&what) {
-        eprintln!("usage: gpuctl [nodes|routes|probe|submit|large] [-v]\n       gpuctl amdgpu [NODE] [-v]\n       gpuctl addon FILE [BUILD]\n       gpuctl heap [--import-ranges]");
+        eprintln!("usage: gpuctl [nodes|routes|probe|submit|large] [-v]\n       gpuctl amdgpu [NODE] [-v]\n       gpuctl addon FILE [BUILD]\n       gpuctl heap [--import-ranges]\n       gpuctl blobs");
         std::process::exit(2);
     }
     if all || what == "nodes" {

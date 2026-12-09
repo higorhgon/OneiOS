@@ -1224,6 +1224,7 @@ adb push STAGE/bin/gpuctl /data/local/tmp/gpuctl
 adb shell su -c 'chmod 755 /data/local/tmp/gpuctl; /data/local/tmp/gpuctl'        # nodes, routes, probe, submit, large
 adb shell su -c '/data/local/tmp/gpuctl routes'                                   # one step alone: nodes|routes|probe|submit|large
 adb shell su -c '/data/local/tmp/gpuctl heap'                                     # no udmabuf (Galaxy S23); --import-ranges can panic an S23
+adb shell su -c '/data/local/tmp/gpuctl blobs'                                    # no udmabuf: each GPU buffer a whole heap buffer (the host-blob route)
 adb shell su -c '/data/local/tmp/gpuctl submit -v'                                # with drm2kgsl's own log lines
 ```
 
@@ -1291,6 +1292,19 @@ runs the amdgpu renderer's self-test instead (not part of the run of all): the s
     (a KGSL object, or a heap buffer bound whole at child offset 0): the remaining route turns the direction around,
     each guest GPU buffer allocated as such memory and mapped into the guest outside its RAM (virtio-gpu host blobs).
     Not designed or built yet; xnuhost's tasks map only the RAM memfd today.
+- `gpuctl blobs` (not part of the run of all; 2026-12-09) checks the pieces of that host-blob route: each GPU buffer
+  a whole `/dev/dma_heap/system` buffer, imported into KGSL and bound into a VBO at child offset 0 only (the import
+  bug and the panic are at other offsets). Whether one page of a heap buffer maps alone at its offset and is the same
+  memory as the whole map (the guest's tasks would map these buffers page by page); 50 rounds of 6 buffers (4 KiB,
+  64 KiB, 1, 4, 16 and 64 MiB) bound at slots 128 MiB apart, the first and last page of each written by the GPU
+  (`CP_MEM_WRITE`), a CPU-written word copied from the first buffer to the last one's last page (`CP_MEM_TO_MEM`), all
+  read back through the CPU's maps, then unbound and freed; last, a whole 16 MiB buffer bound and unbound 300 times.
+  The last line is `blobs: PASS ...` then `ok`, or `FAILED at: blobs`.
+
+  **On the S23 (2026-12-09)**, three runs: `blobs: PASS`. One page maps alone (the second and the last of a 1 MiB
+  buffer, the same memory as the whole map); 50 of 50 rounds pass in about 1.6 s each run; a whole 16 MiB bind and
+  unbind costs 0.35-1.1 ms the pair; no GPU fault in `dmesg`, no reboot. So the host-blob route's memory works on this
+  kernel. What it still needs is written in [s23.md](s23.md) ("The zero-copy route without udmabuf").
 - `gpuctl probe` opens KGSL through drm2kgsl and prints the capset a guest would get (expect chip `0x43051400`, the
   Adreno 750, and on this phone `GPU addresses 0x4000000000 + 192 GiB`, not 256).
 - `gpuctl submit` does what one guest context does: the context, its response buffer from the pool, `GET_PARAM`
