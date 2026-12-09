@@ -586,7 +586,10 @@ static TABLE: [HostDevice; 11] = [
             "thermal-cap-dwell-ms=120000",
             "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
         ],
-        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
+        // ONEIOS_KGSL_SVM_FAULT_CUTOFF=0: the S23 has no /dev/udmabuf, so the KGSL SVM renderer runs, and its GPU page
+        // faults cut backboardd off the GPU every 45-60 s (a Lock Screen respawn loop, issue 186); KGSL does not halt
+        // on them here (ft_pagefault_policy=0x0) and the 2026-12-09 session had 15+ faults with no reset.
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1", "ONEIOS_KGSL_SVM_FAULT_CUTOFF=0"],
         takeover: true,
     },
 ];

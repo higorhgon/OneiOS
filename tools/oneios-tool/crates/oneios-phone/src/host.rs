@@ -325,7 +325,7 @@ pub const TABLE: &[HostDevice] = &[
             "thermal-cap-dwell-ms=120000",
             "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
         ],
-        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
+        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1", "ONEIOS_KGSL_SVM_FAULT_CUTOFF=0"],
         takeover: true,
     },
 ];
@@ -556,7 +556,9 @@ mod tests {
         let f =
             parse("ro.product.model=SM-S911B\nro.product.device=dm1q\nro.board.platform=kalama\nro.soc.model=SM8550\n");
         assert!(line(&f).starts_with("host: galaxy-s23 (Galaxy S23 (SM-S911, SM8550)), matched by ro.product.model=SM-S911B; defaults: panel-fallback=1080x2340@120, hw-backend-haptics=treble, hw-backend-fallback=1, session-mode=takeover, display-ack=send"));
-        assert!(line(&f).ends_with("ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1"));
+        assert!(
+            line(&f).ends_with("ONEIOS_CPU_FAST_FIRST=1, ONEIOS_CPU_PIN_CORE_CTL=1, ONEIOS_KGSL_SVM_FAULT_CUTOFF=0")
+        );
         let f = parse("ro.product.model=SC-51G\nro.product.device=m1q\nro.board.platform=canoe\nro.soc.model=SM8850\n");
         assert!(line(&f).contains("width=1179, height=2556, scale=3, hz=120, artwork-subtype=2556, corner-radius=39"));
         assert!(line(&f).contains("cpu-pin=1, brightness-hold-off=1, memory-class=auto, ram-session-reserve=2048M, task-trim-idle=20, hw-backend-haptics=treble, wifi-cell-if-no-wifi=1, cell-iradio=1"));

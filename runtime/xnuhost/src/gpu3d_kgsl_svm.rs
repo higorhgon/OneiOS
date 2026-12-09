@@ -1273,6 +1273,69 @@ const GUARD_BYTES: u64 = 1 << 20;
 /// Guards at most (each is real KGSL memory).
 const GUARDS_MAX: usize = 16;
 
+/// Whether a KGSL page fault cuts the contexts with work on the GPU off it for the rest of their life
+/// ([`note_gpu_fault`]). On by default: on the Mi A3 (SM6125) a fault was followed by a TrustZone reset. Off with
+/// `ONEIOS_KGSL_SVM_FAULT_CUTOFF=0` (the `galaxy-s23` host row): KGSL there does not halt on a page fault
+/// (`ft_pagefault_policy=0x0`) and the phone does not reset, but the cut-off makes backboardd lose its device at every
+/// fault, so the Lock Screen respawns every 45-60 s (OneiOS issue 186).
+fn fault_cutoff() -> bool {
+    !matches!(
+        std::env::var("ONEIOS_KGSL_SVM_FAULT_CUTOFF").ok().as_deref().map(str::trim),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// KGSL's own lines that follow one of our page faults in the kernel log (the faulting block, the context, the nearby
+/// mappings) are copied into `xnuhost.log` for the first [`FAULT_REPORTS`] faults, at most [`FAULT_REPORT_LINES`]
+/// each, among at most [`FAULT_REPORT_RECORDS`] kernel records after the fault line; `dmesg` keeps them only minutes.
+const FAULT_REPORTS: u32 = 8;
+const FAULT_REPORT_LINES: u32 = 32;
+const FAULT_REPORT_RECORDS: u32 = 256;
+
+/// The text of a `/dev/kmsg` record (`prio,seq,usec,flags;text`, then continuation lines), its first line only.
+fn kmsg_text(record: &str) -> &str {
+    let text = record.split_once(';').map_or(record, |(_, t)| t);
+    text.lines().next().unwrap_or("").trim_end()
+}
+
+/// Which kernel records after one of our GPU page faults are KGSL's report of it ([`FAULT_REPORTS`]).
+#[derive(Default)]
+struct FaultReport {
+    /// Faults seen so far.
+    faults: u32,
+    /// KGSL lines still to copy for the current fault, and kernel records still to look at.
+    lines_left: u32,
+    records_left: u32,
+}
+
+impl FaultReport {
+    /// One of our faults: its report is copied when it is one of the first [`FAULT_REPORTS`].
+    fn fault(&mut self) {
+        self.faults += 1;
+        let on = self.faults <= FAULT_REPORTS;
+        self.lines_left = if on { FAULT_REPORT_LINES } else { 0 };
+        self.records_left = if on { FAULT_REPORT_RECORDS } else { 0 };
+    }
+
+    /// Any other kernel record: `Some(text)` when it is a KGSL line of the current report.
+    fn line<'a>(&mut self, text: &'a str) -> Option<&'a str> {
+        if self.lines_left == 0 || self.records_left == 0 {
+            return None;
+        }
+        self.records_left -= 1;
+        // Another process's fault starts another report.
+        if text.contains("GPU PAGE FAULT") {
+            self.lines_left = 0;
+            return None;
+        }
+        if !(text.contains("kgsl") || text.contains("adreno")) {
+            return None;
+        }
+        self.lines_left -= 1;
+        Some(text)
+    }
+}
+
 /// Makes guard mappings: zero-filled KGSL SVM buffers at GPU addresses the GPU reads although no BO is there, so the
 /// read returns zeros instead of a translation fault (on SM6125 a fault has been followed by a TrustZone reset).
 #[derive(Clone)]
@@ -1342,8 +1405,9 @@ fn parse_gpu_fault(line: &str, pid: u32) -> Option<u64> {
 }
 
 /// Marks every context with work on the GPU (and the owner of `addr`'s slice) as having taken a GPU page fault at
-/// `addr`, so their submits are refused; returns a description for the log line.
-fn note_gpu_fault(st: &mut State, addr: u64, va_start: u64, slice_size: u64) -> String {
+/// `addr`, so their submits are refused; with `cutoff` false ([`fault_cutoff`]) they are only named and keep the GPU.
+/// Returns a description for the log line.
+fn note_gpu_fault(st: &mut State, addr: u64, va_start: u64, slice_size: u64, cutoff: bool) -> String {
     let slice = addr.checked_sub(va_start).map(|o| o / slice_size);
     let mut owner = String::from("no context");
     let mut cut = Vec::new();
@@ -1353,16 +1417,20 @@ fn note_gpu_fault(st: &mut State, addr: u64, va_start: u64, slice_size: u64) -> 
             owner = format!("context {id} ({})", c.name);
         }
         if (c.has_busy_work() || owns) && c.gpu_fault.is_none() {
-            c.gpu_fault = Some(addr);
+            if cutoff {
+                c.gpu_fault = Some(addr);
+            }
             cut.push(format!("{id} ({})", c.name));
         }
     }
     cut.sort();
-    format!(
-        "slice {} ({owner}); submits refused from now on for {}",
-        slice.map_or_else(|| "-".to_owned(), |s| s.to_string()),
-        if cut.is_empty() { "none new".to_owned() } else { cut.join(", ") }
-    )
+    let names = if cut.is_empty() { "none new".to_owned() } else { cut.join(", ") };
+    let slice = slice.map_or_else(|| "-".to_owned(), |s| s.to_string());
+    if cutoff {
+        format!("slice {slice} ({owner}); submits refused from now on for {names}")
+    } else {
+        format!("slice {slice} ({owner}); submits kept (ONEIOS_KGSL_SVM_FAULT_CUTOFF=0) for {names}")
+    }
 }
 
 /// Follows the kernel log (`/dev/kmsg`, a blocking read per record; no polling) for KGSL page faults of this process.
@@ -1375,8 +1443,10 @@ fn watch_gpu_faults(st: Arc<Mutex<State>>, log: LogFn, va_start: u64, slice_size
     let Ok(mut kmsg) = std::fs::File::open("/dev/kmsg") else { return };
     let _ = kmsg.seek(SeekFrom::End(0));
     let pid = std::process::id();
+    let cutoff = fault_cutoff();
     let spawned = xh_core::thread::spawn("kgsl-svm-faults", move || {
         let mut buf = vec![0u8; 8192];
+        let mut report = FaultReport::default();
         loop {
             // One record per read; EPIPE (records overwritten) just continues.
             let n = match kmsg.read(&mut buf) {
@@ -1388,10 +1458,16 @@ fn watch_gpu_faults(st: Arc<Mutex<State>>, log: LogFn, va_start: u64, slice_size
                 Err(_) => return,
             };
             let line = String::from_utf8_lossy(&buf[..n]);
-            let Some(addr) = parse_gpu_fault(&line, pid) else { continue };
+            let Some(addr) = parse_gpu_fault(&line, pid) else {
+                if let Some(text) = report.line(kmsg_text(&line)) {
+                    log(0, &format!("gpu: kgsl-svm: kernel: {text}"));
+                }
+                continue;
+            };
+            report.fault();
             let (what, guard) = {
                 let mut g = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                (note_gpu_fault(&mut g, addr, va_start, slice_size), guards.map(&mut g, addr))
+                (note_gpu_fault(&mut g, addr, va_start, slice_size, cutoff), guards.map(&mut g, addr))
             };
             let guard =
                 guard.map_or_else(|| "no guard".to_owned(), |(b, l)| format!("guard [0x{b:x}, +{} KiB)", l >> 10));
@@ -1427,6 +1503,19 @@ pub fn open(
             .collect();
         log(1, &format!("gpu: kgsl-svm: guards at GPU addresses read with no BO there: {}", made.join(", ")));
     }
+    let policy = std::fs::read_to_string("/sys/class/kgsl/kgsl-3d0/ft_pagefault_policy");
+    log(
+        1,
+        &format!(
+            "gpu: kgsl-svm: on a GPU page fault: {} (KGSL ft_pagefault_policy {})",
+            if fault_cutoff() {
+                "the contexts with work on the GPU lose it"
+            } else {
+                "the contexts keep the GPU (ONEIOS_KGSL_SVM_FAULT_CUTOFF=0)"
+            },
+            policy.as_deref().map_or("unknown", str::trim)
+        ),
+    );
     watch_gpu_faults(renderer.st.clone(), log, renderer.probe.va_start, renderer.slice_size, guards);
     Ok(Box::new(renderer))
 }
@@ -4792,7 +4881,7 @@ mod tests {
         // Context 1 has a submit on the GPU when the fault (outside every client's slice) is logged.
         h.gem_submit(1, 4, q, 7, &[(MSM_SUBMIT_BO_READ, 11)], &[(0, 0, 16)]);
         h.gpu.submit_fence(1, 1, 70).expect("submit_fence");
-        let what = note_gpu_fault(&mut h.gpu.st(), 0x7_7a5a_6000, TEST_VA_START, 256 << 20);
+        let what = note_gpu_fault(&mut h.gpu.st(), 0x7_7a5a_6000, TEST_VA_START, 256 << 20, true);
         assert!(what.starts_with("slice 7 (no context)"), "{what}");
         assert!(what.contains("1 (test)") && !what.contains("idle"), "{what}");
         *gate.0.lock().unwrap() = true;
@@ -4804,6 +4893,61 @@ mod tests {
         h.gem_submit(1, 5, q, 8, &[(MSM_SUBMIT_BO_READ, 11)], &[(0, 0, 16)]);
         assert_eq!(dev.inner.lock().unwrap().submits.len(), before);
         assert!(h.gpu.st().ctx[&2].gpu_fault.is_none());
+    }
+
+    #[test]
+    fn without_the_cutoff_a_gpu_page_fault_names_the_contexts_and_keeps_their_submits() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let dev = MockKgsl::with_gate(Some(gate.clone()));
+        let mut h = Harness::new(dev.clone());
+        let (_sh, _va, q) = ctx_with_cmd_bo(&mut h);
+
+        h.gem_submit(1, 4, q, 7, &[(MSM_SUBMIT_BO_READ, 11)], &[(0, 0, 16)]);
+        h.gpu.submit_fence(1, 1, 70).expect("submit_fence");
+        let what = note_gpu_fault(&mut h.gpu.st(), 0x4b_e002_6000, TEST_VA_START, 256 << 20, false);
+        assert!(what.contains("submits kept") && what.contains("1 (test)"), "{what}");
+        assert!(h.gpu.st().ctx[&1].gpu_fault.is_none());
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        h.gpu.waiter.flush_all();
+
+        // The next submit still reaches KGSL.
+        let before = dev.inner.lock().unwrap().submits.len();
+        h.gem_submit(1, 5, q, 8, &[(MSM_SUBMIT_BO_READ, 11)], &[(0, 0, 16)]);
+        assert_eq!(dev.inner.lock().unwrap().submits.len(), before + 1);
+        assert_eq!(h.gpu.st().refused_total, 0);
+    }
+
+    #[test]
+    fn kgsl_report_lines_after_our_fault_are_copied_for_the_first_faults_only() {
+        assert_eq!(
+            kmsg_text("3,4322,673394900,-;kgsl kgsl-3d0: FAULTING BLOCK: UCHE: SP\n SUBSYSTEM=platform"),
+            "kgsl kgsl-3d0: FAULTING BLOCK: UCHE: SP"
+        );
+        let mut r = FaultReport::default();
+        // Nothing before a fault.
+        assert_eq!(r.line("kgsl kgsl-3d0: ---- nearby memory ----"), None);
+        r.fault();
+        assert_eq!(r.line("kgsl kgsl-3d0: FAULTING BLOCK: UCHE: SP"), Some("kgsl kgsl-3d0: FAULTING BLOCK: UCHE: SP"));
+        assert_eq!(r.line("sec_bat_monitor_work: Status(Charging)"), None, "not a KGSL line");
+        assert_eq!(
+            r.line("kgsl kgsl-3d0: [0x3c00000000 - 0x3c00400000] <- fault"),
+            Some("kgsl kgsl-3d0: [0x3c00000000 - 0x3c00400000] <- fault")
+        );
+        // Another process's fault ends the report.
+        assert_eq!(r.line("kgsl kgsl-3d0: GPU PAGE FAULT: addr = 1000 pid= 1 name=other"), None);
+        assert_eq!(r.line("kgsl kgsl-3d0: FAULTING BLOCK: TP"), None);
+        // At most FAULT_REPORT_LINES lines of a report.
+        r.fault();
+        let copied = (0..FAULT_REPORT_LINES + 5).filter(|_| r.line("kgsl kgsl-3d0: x").is_some()).count();
+        assert_eq!(copied as u32, FAULT_REPORT_LINES);
+        // Only the first FAULT_REPORTS faults get a report.
+        for _ in 2..FAULT_REPORTS {
+            r.fault();
+        }
+        assert!(r.line("kgsl kgsl-3d0: x").is_some());
+        r.fault();
+        assert_eq!(r.line("kgsl kgsl-3d0: x"), None);
     }
 
     #[test]

@@ -783,6 +783,23 @@ At start the log line is `gpu: kgsl-svm: guards at GPU addresses read with no BO
 [0x77a500000, +1024 KiB)`. What reads these addresses (and what then uses the zeros) is still not known.
 Host tests: `guards_cover_known_fault_addresses_yield_to_bos_and_come_back`, `a_fault_gets_a_guard_in_a_window_free_of_bos`.
 
+**The cut-off per device, and KGSL's report in the log (2026-12-09; host-tested, booted once on an S23).** The Galaxy S23
+(`SM8550`, Adreno 740, no `/dev/udmabuf`, [s23.md](s23.md)) runs this renderer and faults the same way: fixed addresses
+(`0x4be0026000`, `0x4b69839740`, ...) above the whole SVM window, from backboardd. There KGSL does not halt on a fault
+(`ft_pagefault_policy=0x0`) and 15+ faults in a 19-minute session gave no reset, but the cut-off took backboardd's
+device at each one, so backboardd exited and SpringBoard respawned every 45-60 s (issue #186). Now:
+- `ONEIOS_KGSL_SVM_FAULT_CUTOFF=0` (set by the `galaxy-s23` host row's env; default on everywhere else) keeps the
+  contexts on the GPU after a fault; the fault line says `submits kept (ONEIOS_KGSL_SVM_FAULT_CUTOFF=0) for ...`. At
+  start: `gpu: kgsl-svm: on a GPU page fault: ... (KGSL ft_pagefault_policy X)`.
+- The watcher copies KGSL's own lines after each of the first 8 faults (at most 32 lines each, among the next 256
+  kernel records) as `gpu: kgsl-svm: kernel: <text>`: the faulting block and the nearby mappings, which `dmesg` loses
+  within minutes.
+Host tests: `without_the_cutoff_a_gpu_page_fault_names_the_contexts_and_keeps_their_submits`,
+`kgsl_report_lines_after_our_fault_are_copied_for_the_first_faults_only`. The S23's boot with it (s23.md "The second
+boot"): KGSL's report names `FAULTING BLOCK: UCHE: BR_SP`, `read translation fault`, and an `**EMPTY**` page far from
+the nearest mapping (a pointer a shader computed); the faults ran for about a minute and stopped, there was no reset,
+backboardd never exited, and the Home Screen took touch, at 9-25 frames/s (the per-submit copies and scan above).
+
 ### 2.5 One frame end to end, and the way to 120 fps (fix-fps-scheduler-migration, 2026-11-23)
 
 At 120 Hz a frame has 8.3 ms. The numbers below are from the phone's boot of 2026-11-23 03:28 (main `b99dcfe` with
