@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! Where the heat comes from (2026-11-14): one sample of the host's load from named files only (never a folder list),
+//! Where the heat comes from (2026-11-14): one sample of the host's load from named files only (the one folder list:
+//! [`HostProcs`], every process's CPU ticks),
 //! and the "thermal: N s: host CPU ..." line between two samples.
 
 use super::{deci_text, strtoll, Raw};
@@ -164,5 +165,100 @@ impl HostLoad {
         let zone = raw.map(|r| r.soc_zone.as_str()).filter(|z| !z.is_empty()).unwrap_or("-");
         out += &format!("; case {}, SoC {} ({zone})", reading(|r| r.skin), reading(|r| r.soc));
         out
+    }
+}
+
+/// Every host process's CPU ticks (`utime + stime` of root/proc/PID/stat, its threads included) and name, by PID:
+/// for the "thermal: N s: host's busiest besides xnuhost" line. The one folder list of this module: about 700
+/// small reads every [`LOAD_MS`] on the thermal thread (some ms), to name what takes the host's CPUs from iOS's vCPUs
+/// (the S23's sixth boot: 708-748% of 800 busy, xnuhost 350-445%, the rest unnamed; each vCPU waited 30% of its time
+/// for a host CPU).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostProcs {
+    /// PID -> (ticks, name, start time in ticks since boot: a PID reused by a new process has another).
+    pub ticks: std::collections::HashMap<u32, (u64, String, u64)>,
+}
+
+/// The name (comm) of a /proc/PID/stat text: between the first '(' and the last ')'.
+fn stat_comm(text: &str) -> Option<&str> {
+    Some(&text[text.find('(')? + 1..text.rfind(')')?])
+}
+
+/// starttime (field 22) of a /proc/PID/stat text. A kworker's name changes with the work it runs (`kworker/u16:5-u`, `-q`,
+/// ...), so a process is known by its PID and start, not its name.
+fn stat_start(text: &str) -> Option<u64> {
+    text[text.rfind(')')? + 1..].split_whitespace().nth(19)?.parse().ok()
+}
+
+impl HostProcs {
+    pub fn read(root: &str) -> HostProcs {
+        let mut out = HostProcs::default();
+        let Ok(dir) = std::fs::read_dir(format!("{root}/proc")) else { return out };
+        for entry in dir.flatten() {
+            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+            let Some(text) = read_text(root, &format!("/proc/{pid}/stat"), 1023) else { continue };
+            if let (Some(ticks), Some(comm), Some(start)) = (stat_ticks(&text), stat_comm(&text), stat_start(&text)) {
+                out.ticks.insert(pid, (ticks, crate::log::truncate(comm, 15).to_owned(), start));
+            }
+        }
+        out
+    }
+
+    /// After "thermal: ": "30 s: host's busiest besides xnuhost: NAME[PID] P%, NAME x K Q%, ... (top `n`; all the
+    /// others R%)", per cent of one CPU as in [`HostLoad::line`] (its interval and CPU count: `load_was`,
+    /// `load_now`). Processes of one name are summed (`x K`: K of them, e.g. xnuhost's task processes, iOS's own
+    /// work); a process is the same one when its PID and start are (a process born in the interval counts all its
+    /// ticks); `me` (xnuhost's PID) is left out. None when the interval cannot be measured.
+    pub fn line(
+        was: &HostProcs,
+        now: &HostProcs,
+        load_was: &HostLoad,
+        load_now: &HostLoad,
+        me: u32,
+        n: usize,
+    ) -> Option<String> {
+        let dt = load_now.total().saturating_sub(load_was.total());
+        if !(load_now.have_cpu && load_was.have_cpu) || dt == 0 || now.ticks.is_empty() {
+            return None;
+        }
+        let ncpu = u64::from(load_now.ncpu.max(1));
+        let share = |d: u64| (d * 100 * ncpu + dt / 2) / dt;
+        // name -> (ticks in the interval, processes with ticks, the lowest such PID)
+        let mut by_name: std::collections::HashMap<&str, (u64, u32, u32)> = std::collections::HashMap::new();
+        for (&pid, (t, name, start)) in &now.ticks {
+            if pid == me {
+                continue;
+            }
+            let before = was.ticks.get(&pid).filter(|(_, _, s)| s == start).map_or(0, |(b, ..)| *b);
+            let d = t.saturating_sub(before);
+            if d == 0 {
+                continue;
+            }
+            let g = by_name.entry(name.as_str()).or_insert((0, 0, u32::MAX));
+            g.0 += d;
+            g.1 += 1;
+            g.2 = g.2.min(pid);
+        }
+        let mut used: Vec<(&str, (u64, u32, u32))> = by_name.into_iter().collect();
+        used.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then(a.0.cmp(b.0)));
+        let top: Vec<String> =
+            used.iter()
+                .take(n)
+                .map(|&(name, (d, k, pid))| {
+                    if k == 1 {
+                        format!("{name}[{pid}] {}%", share(d))
+                    } else {
+                        format!("{name} x {k} {}%", share(d))
+                    }
+                })
+                .collect();
+        let rest: u64 = used.iter().skip(n).map(|&(_, (d, ..))| d).sum();
+        let ms = load_now.ms.saturating_sub(load_was.ms);
+        Some(format!(
+            "{} s: host's busiest besides xnuhost: {} (top {n}; all the others {}%)",
+            (ms + 500) / 1000,
+            if top.is_empty() { "-".to_owned() } else { top.join(", ") },
+            share(rest)
+        ))
     }
 }

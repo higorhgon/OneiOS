@@ -216,6 +216,22 @@ threads, zram's kswapd); `Charging` with a large current while the case rises is
 Tests: `cargo test -p onebridges thermal::tests::load` (the line from fake `/proc` and battery files, missing files, the
 worker's line at its period). Not run on the phone.
 
+**Which other processes (2026-12-09):** after the load line, one more names them (`HostProcs::read`, `HostProcs::line`
+in `load.rs`), from every `/proc/PID/stat` (utime + stime, threads included; the module's one folder list, about 700
+small reads every 30 s on this thread):
+
+```
+thermal: 30 s: host's busiest besides xnuhost: xnuhost-tasks x 41 180%, kworker/u16:5-q[20287] 50%, ... (top 6; all the others 3%)
+```
+
+Per cent of one CPU over the load line's interval. Processes of one name are summed (`x K`: K of them; `xnuhost-tasks`
+are xnuhost's task processes, iOS's own work, which the load line's `xnuhost` leaves out). A process is known by its
+PID and start time, not its name: a kworker's name changes with the work it runs (the first version compared names, so
+the S23's seventh boot showed one kworker at 141-154%, its whole life's ticks). A process born in the interval counts
+all its ticks; xnuhost (this process) is left out. Why: the S23's sixth boot ([docs/s23.md](../../../docs/s23.md))
+had the host at 708-748% of 800 with xnuhost at 350-445%, and every vCPU waited about 30% of its time for a host
+CPU; this line names where the rest goes. Tests: `cargo test -p onebridges thermal::tests::host_busiest_processes`.
+
 **What the clocks did (2026-11-23):** with the load line, one more (`Clocks::read`, `Clocks::line` in `clocks.rs`):
 
 ```

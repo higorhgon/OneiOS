@@ -490,6 +490,61 @@ fn worker() {
     t.close();
 }
 
+/// The busiest host processes besides xnuhost between two samples: ticks over the interval, a process known by its
+/// PID and start (a kworker renamed by its work is the same one; a PID reused by a new process counts from 0, as does
+/// one born in the interval), processes of one name summed, xnuhost left out, the rest summed.
+#[test]
+fn host_busiest_processes() {
+    let b = Base::new("procs");
+    let stat = |busy: u64, idle: u64| {
+        let mut text = format!("cpu  {busy} 0 0 {idle} 0 0 0 0 0 0\n");
+        for i in 0..8 {
+            text += &format!("cpu{i} 1 2 3 4 5 6 7 0 0 0\n");
+        }
+        b.put("/proc/stat", &text);
+    };
+    let proc_stat = |pid: u32, comm: &str, ticks: u64, start: u64| {
+        b.put(
+            &format!("/proc/{pid}/stat"),
+            &format!(
+                "{pid} ({comm}) S 1 1 1 0 -1 0 0 0 0 0 {} {} 0 0 20 0 1 0 {start} 2 3\n",
+                ticks / 2,
+                ticks - ticks / 2
+            ),
+        );
+    };
+    stat(1000, 99_000);
+    proc_stat(10, "kworker/u16:5-u", 5000, 7);
+    proc_stat(20, "xnuhost-tasks", 100, 50);
+    proc_stat(21, "xnuhost-tasks", 200, 51);
+    proc_stat(30, "xnuhost", 9000, 40);
+    proc_stat(40, "old", 50, 8);
+    let mut was_load = HostLoad::read(&b.0);
+    let was = HostProcs::read(&b.0);
+    assert_eq!(was.ticks.len(), 5);
+    // 30 s on 8 CPUs at 100 ticks a second: 24000 ticks, 3000 of one CPU.
+    stat(1000 + 12_000, 99_000 + 12_000);
+    proc_stat(10, "kworker/u16:5-q", 5000 + 1500, 7); // renamed by its work, the same one: 50%
+    proc_stat(20, "xnuhost-tasks", 100 + 1200, 50); // 40%
+    proc_stat(21, "xnuhost-tasks", 200 + 900, 51); // 30%
+    proc_stat(30, "xnuhost", 9000 + 12_000, 40); // xnuhost: left out
+    proc_stat(40, "reused", 60, 9000); // a new process on an old PID: 60 ticks, 2%
+    proc_stat(50, "born", 30, 9100); // 1%
+    let mut now_load = HostLoad::read(&b.0);
+    let now = HostProcs::read(&b.0);
+    was_load.ms = 1000;
+    now_load.ms = 31000;
+    assert_eq!(
+        HostProcs::line(&was, &now, &was_load, &now_load, 30, 2).as_deref(),
+        Some(
+            "30 s: host's busiest besides xnuhost: xnuhost-tasks x 2 70%, kworker/u16:5-q[10] 50% (top 2; all the \
+             others 3%)"
+        )
+    );
+    // No CPU sample: no line.
+    assert_eq!(HostProcs::line(&was, &now, &HostLoad::default(), &now_load, 30, 2), None);
+}
+
 /// The load line from fake /proc and battery files: two samples 30 s apart on an 8-CPU host.
 #[test]
 fn load() {

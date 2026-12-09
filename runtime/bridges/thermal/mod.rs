@@ -19,7 +19,7 @@ mod session;
 mod tests;
 
 pub use clocks::{cpu_list, cpu_ticks, Clocks, PolicyClocks};
-pub use load::{stat_ticks, HostLoad, LOAD_MS};
+pub use load::{stat_ticks, HostLoad, HostProcs, LOAD_MS};
 pub use session::{Listener, Options, Thermal};
 
 use crate::hal::{self, Temperature};

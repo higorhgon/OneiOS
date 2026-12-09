@@ -4548,7 +4548,8 @@ compressing the guest's RAM: the memory fix is fix-ram-fit's), top 800 % with 22
 SpringBoard about 70 %. Two new lines say where the heat goes at the next boot, and what decides each part:
 
 - `thermal: 30 s: host CPU ...` (the bridge, every 30 s: the host's busy, sys, user, irq; swap in and out KiB/s;
-  xnuhost's own CPU; the battery's temperature, status and current; case and SoC): `runtime/bridges/thermal/README.md`.
+  xnuhost's own CPU; the battery's temperature, status and current; case and SoC), then since 2026-12-09
+  `thermal: 30 s: host's busiest besides xnuhost: NAME[PID] P%, ...` (the top 6 other host processes): `runtime/bridges/thermal/README.md`.
 - `oneios-cpu-sys: 10 s: ...` after each `oneios-cpu:` line (the gpu archive, `OneiOSAdreno.cpp`): the same busiest
   processes' kernel time. **backboardd's 300 %:** its share in kernel time is its system calls, faults and IOKit calls,
   among them the framebuffer swap. A BGRA frame is presented from the surface's own pages (no copy in the guest; the

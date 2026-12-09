@@ -3,8 +3,8 @@
 //! is the host's own protection and does not wait for the guest), its two listeners, the load line.
 
 use super::{
-    deci_text, decide, dwell_cap, from_hal, level_name, parse_limits, Clocks, HostLoad, Limits, Raw, Sensors, State,
-    TrebleZones,
+    deci_text, decide, dwell_cap, from_hal, level_name, parse_limits, Clocks, HostLoad, HostProcs, Limits, Raw,
+    Sensors, State, TrebleZones,
 };
 use super::{BY_BATTERY, BY_SKIN, BY_SOC, LOAD_MS, POLL_MS, SOC_SAMPLES_MAX, UNKNOWN};
 use crate::hal::{self, Temperature};
@@ -128,6 +128,8 @@ struct Run {
     cap_eff_ms: u64,
     /// The last load sample.
     load: HostLoad,
+    /// The last sample of every host process's CPU ticks (the "host's busiest besides xnuhost" line).
+    procs: HostProcs,
     /// The last clocks sample (the "thermal: N s clocks:" line, with the load line).
     clocks: Clocks,
     hal_failed: bool,
@@ -259,6 +261,11 @@ impl Shared {
         let (now, stat_text) = HostLoad::read_with_stat(&self.sensors.root);
         let page = xh_core::sys::page_size();
         br_info!("thermal: {}", HostLoad::line(&run.load, &now, Some(&run.now.raw), page));
+        let procs = HostProcs::read(&self.sensors.root);
+        if let Some(line) = HostProcs::line(&run.procs, &procs, &run.load, &now, std::process::id(), 6) {
+            br_info!("thermal: {line}");
+        }
+        run.procs = procs;
         run.load = now;
         let clocks = Clocks::read_with_stat(&self.sensors.root, stat_text.as_deref(), Some(&run.clocks));
         if let Some(line) = Clocks::line(&run.clocks, &clocks) {
@@ -411,6 +418,7 @@ impl Thermal {
         let load_ms = if o.load_ms != 0 { o.load_ms } else { LOAD_MS };
         let (load, stat_text) = HostLoad::read_with_stat(&sensors.root);
         let clocks = Clocks::read_with_stat(&sensors.root, stat_text.as_deref(), None);
+        let procs = HostProcs::read(&sensors.root);
         let shared = Shared {
             sensors,
             treble_supplement,
@@ -420,7 +428,7 @@ impl Thermal {
             cap_off,
             cap_dwell_ms,
             load_ms,
-            run: Mutex::new(Run { load, clocks, ..empty_run() }),
+            run: Mutex::new(Run { load, clocks, procs, ..empty_run() }),
             wake: Condvar::new(),
         };
         let raw = {
@@ -541,6 +549,7 @@ fn empty_run() -> Run {
         cap_eff: 0,
         cap_eff_ms: 0,
         load: HostLoad::default(),
+        procs: HostProcs::default(),
         clocks: Clocks::default(),
         hal_failed: false,
         case_from: "unknown",
