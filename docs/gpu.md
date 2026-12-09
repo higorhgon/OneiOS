@@ -823,6 +823,22 @@ boot"): KGSL's report names `FAULTING BLOCK: UCHE: BR_SP`, `read translation fau
 the nearest mapping (a pointer a shader computed); the faults ran for about a minute and stopped, there was no reset,
 backboardd never exited, and the Home Screen took touch, at 9-25 frames/s (the per-submit copies and scan above).
 
+**A BO at a taken address, and unbacked BOs without the cut-off (2026-12-09; host-tested, not booted yet).** The S23's
+fifth to eighth boots each had 1-8 small BOs (4-140 KiB, most backboardd's) whose map failed because the address was still taken
+(the copy path: KGSL's `_get_svm_area ... failed error -12`, `Out of memory`; zero-copy: `File exists`); the BO was unbacked, its context's submits refused
+and its async error raised, Metal said `DeviceLost`, backboardd ended itself (`SIGTERM ... sent by backboardd`) and
+SpringBoard respawned to the Lock Screen (the eighth boot, twice). Two changes:
+- On a second `EEXIST` (or the copy path's `ENOMEM`) the renderer looks at every context's mappings over the range
+  (`KgslSvm::evict_overlaps`): an active BO there is stale (the guest put a new BO over it) and is unmapped, kept
+  retired while its context has work; a retired mapping there has its context flushed; then one more try. One line
+  says what held it: `gpu: kgsl-svm: context N: 0x... + K KiB was taken by BO R of context C at 0x... + K KiB; let go,
+  the new BO mapped` (or `still taken`; when nothing of the renderer's held it, the address's `/proc/self/maps` lines).
+- With `ONEIOS_KGSL_SVM_FAULT_CUTOFF=0` an unbacked BO no longer takes its context off the GPU: no refused submits,
+  no async error, the line ends `its submits go on (ONEIOS_KGSL_SVM_FAULT_CUTOFF=0)`. A read there is one more logged
+  page fault, which the S23 takes without a reset. Every other device keeps the refusal (the Mi A3 resets).
+Host tests: `a_new_bo_over_a_stale_one_takes_its_address`,
+`without_the_cutoff_a_blob_the_host_cannot_back_keeps_the_context_on_the_gpu`.
+
 ### 2.5 One frame end to end, and the way to 120 fps (fix-fps-scheduler-migration, 2026-11-23)
 
 At 120 Hz a frame has 8.3 ms. The numbers below are from the phone's boot of 2026-11-23 03:28 (main `b99dcfe` with

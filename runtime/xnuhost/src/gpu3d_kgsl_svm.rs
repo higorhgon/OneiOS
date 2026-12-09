@@ -1323,6 +1323,10 @@ pub struct KgslSvm {
     /// Guest bytes of the live zero-copy BOs (the quarantine too), and the BOs that fell back to a copy.
     alias_live: Arc<AtomicU64>,
     alias_fallbacks: AtomicU64,
+    /// A BO the host could not back takes its context off the GPU (lost device, submits refused): [`fault_cutoff`]'s
+    /// setting. Off on the S23 (`ONEIOS_KGSL_SVM_FAULT_CUTOFF=0`), where a read of an unmapped address is one more
+    /// logged page fault and no reset, while the lost device made backboardd exit and SpringBoard respawn.
+    strict_unbacked: bool,
 }
 
 /// GPU addresses the Mi A3's GPU read on every boot although no BO was there (UCHE/SP read translation faults in the
@@ -1349,6 +1353,27 @@ fn fault_cutoff() -> bool {
         std::env::var("ONEIOS_KGSL_SVM_FAULT_CUTOFF").ok().as_deref().map(str::trim),
         Some("0" | "off" | "false" | "no")
     )
+}
+
+/// The lines of `/proc/self/maps` over `[iova, +len)` (at most 3), or why there are none: what holds an address that
+/// none of the renderer's mappings does.
+fn maps_at(iova: u64, len: u64) -> String {
+    let Ok(text) = std::fs::read_to_string("/proc/self/maps") else { return "/proc/self/maps unreadable".to_owned() };
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| {
+            let mut r = l.split_whitespace().next().unwrap_or("").split('-');
+            let a = r.next().and_then(|v| u64::from_str_radix(v, 16).ok());
+            let b = r.next().and_then(|v| u64::from_str_radix(v, 16).ok());
+            matches!((a, b), (Some(a), Some(b)) if a < iova.saturating_add(len) && iova < b)
+        })
+        .take(3)
+        .collect();
+    if lines.is_empty() {
+        "nothing in /proc/self/maps (gone since)".to_owned()
+    } else {
+        format!("not the renderer's: {}", lines.join(" | "))
+    }
 }
 
 /// Zero-copy BOs ([`KgslSvm::alloc_and_map_alias`]), with `ONEIOS_KGSL_SVM_ALIAS=1` (the `galaxy-s23` host row): the
@@ -1717,6 +1742,7 @@ pub fn open_with_dev(
         alias_on: AtomicBool::new(false),
         alias_live: Arc::new(AtomicU64::new(0)),
         alias_fallbacks: AtomicU64::new(0),
+        strict_unbacked: fault_cutoff(),
     })
 }
 
@@ -1973,6 +1999,25 @@ impl KgslSvm {
                 self.flush_ctx(ctx_id);
                 match self.dev.mmap_svm(alloc.id, iova, mmapsize) {
                     Ok(p) => p,
+                    // Still taken (KGSL says ENOMEM when its SVM area is: `_get_svm_area ... failed error -12`):
+                    // another context's mapping or a stale one; let it go and try a last time.
+                    Err(Errno(libc::EEXIST | libc::ENOMEM)) => {
+                        let held = self.evict_overlaps(iova, mmapsize);
+                        let r = self.dev.mmap_svm(alloc.id, iova, mmapsize);
+                        err!(
+                            self,
+                            "gpu: kgsl-svm: context {ctx_id}: 0x{iova:x} + {} KiB was taken by {held}; {}",
+                            mmapsize >> 10,
+                            if r.is_ok() { "let go, the new BO mapped" } else { "still taken" }
+                        );
+                        match r {
+                            Ok(p) => p,
+                            Err(e) => {
+                                self.dev.free_id(alloc.id);
+                                return Err(e);
+                            }
+                        }
+                    }
                     Err(e) => {
                         self.dev.free_id(alloc.id);
                         return Err(e);
@@ -2003,6 +2048,60 @@ impl KgslSvm {
             hashes: (0..alloc_size.div_ceil(PAGE_SIZE)).map(|_| AtomicU64::new(0)).collect(),
             alias: false,
         }))
+    }
+
+    /// What of ours still holds `[iova, +len)` when a new BO's map there fails with `EEXIST`, made to let go where it
+    /// can, for every context (not only the BO's): an active BO there is stale (the guest has put a new BO over it, as
+    /// with [`Context::unbacked`]) and is unmapped, kept retired while its context has work; a retired mapping there
+    /// has its context flushed. A quarantined mapping or a guard stays. Returns what held it, for the log (the S23's
+    /// sixth to eighth boots: a 4 KiB backboardd BO at a taken address, 1-2 a boot, each a lost device); when nothing of
+    /// ours did, the address's lines of `/proc/self/maps`.
+    fn evict_overlaps(&self, iova: u64, len: u64) -> String {
+        let mut found = Vec::new();
+        let mut flush = Vec::new();
+        let mut ended = Vec::new();
+        let mut drop_now = Vec::new();
+        {
+            let mut st = self.st();
+            for (&cid, c) in st.ctx.iter_mut() {
+                let busy = c.has_busy_work();
+                for (&res, bo) in c.objects.iter_mut() {
+                    let Some(m) = bo.svm.take_if(|m| ranges_overlap(m.iova, m.mmapsize, iova, len)) else {
+                        continue;
+                    };
+                    found.push(format!("BO {res} of context {cid} at 0x{:x} + {} KiB", m.iova, m.mmapsize >> 10));
+                    bo.iova = 0;
+                    bo.uploaded_once = false;
+                    ended.push(std::mem::replace(&mut bo.life, BoLife::new()));
+                    if busy {
+                        c.retired_mappings.push(m);
+                    } else {
+                        drop_now.push(m);
+                    }
+                }
+                if c.retired_mappings.iter().any(|m| ranges_overlap(m.iova, m.mmapsize, iova, len)) {
+                    found.push(format!("a retired mapping of context {cid}"));
+                    flush.push(cid);
+                }
+            }
+            if st.quarantine.values().any(|m| ranges_overlap(m.iova, m.mmapsize, iova, len)) {
+                found.push("a quarantined mapping (its submit never retired)".to_owned());
+            }
+            if st.guards.iter().any(|m| ranges_overlap(m.iova, m.mmapsize, iova, len)) {
+                found.push("a guard".to_owned());
+            }
+        }
+        for life in ended {
+            life.end();
+        }
+        drop(drop_now);
+        for cid in flush {
+            self.flush_ctx(cid);
+        }
+        if found.is_empty() {
+            found.push(maps_at(iova, len));
+        }
+        found.join(", ")
     }
 
     /// Turns zero-copy BOs on ([`KgslSvm::alloc_and_map_alias`]); `ram` is the guest RAM's memfd, kept for the
@@ -2094,7 +2193,21 @@ impl KgslSvm {
             Err(Errno(libc::EEXIST)) => {
                 // A retired mapping of this context may still sit there: as the copy path does, flush and retry once.
                 self.flush_ctx(ctx_id);
-                map_all().map_err(|e| (e, false))?;
+                match map_all() {
+                    Err(Errno(libc::EEXIST)) => {
+                        // Another context's mapping, or a stale one: let it go and try a last time.
+                        let held = self.evict_overlaps(iova, alloc_size);
+                        let r = map_all();
+                        err!(
+                            self,
+                            "gpu: kgsl-svm: context {ctx_id}: 0x{iova:x} + {} KiB was taken by {held}; {}",
+                            alloc_size >> 10,
+                            if r.is_ok() { "let go, the new BO mapped" } else { "still taken" }
+                        );
+                        r.map_err(|e| (e, false))?;
+                    }
+                    r => r.map_err(|e| (e, false))?,
+                }
             }
             r => r.map_err(|e| (e, false))?,
         }
@@ -2281,6 +2394,16 @@ impl KgslSvm {
         let mut st = self.st();
         st.unbacked_total += 1;
         let Some(c) = st.ctx.get_mut(&ctx_id) else { return };
+        if !self.strict_unbacked {
+            // The context keeps the GPU: a read there is a logged page fault (ONEIOS_KGSL_SVM_FAULT_CUTOFF=0).
+            err!(
+                self,
+                "gpu: kgsl-svm: context {ctx_id} ({}): {what} at 0x{iova:x} + {} KiB has no GPU memory ({e}); its submits go on (ONEIOS_KGSL_SVM_FAULT_CUTOFF=0)",
+                c.name,
+                len >> 10
+            );
+            return;
+        }
         if iova != 0 && !c.unbacked.contains(&(iova, len)) {
             c.unbacked.push((iova, len));
         }
@@ -4955,6 +5078,65 @@ mod tests {
         h.gpu.waiter.flush_all();
         assert_eq!(dev.inner.lock().unwrap().submits.len(), 1);
         assert_eq!(h.gpu.live_bytes.load(Ordering::Relaxed), 4096 + 8192);
+    }
+
+    #[test]
+    fn without_the_cutoff_a_blob_the_host_cannot_back_keeps_the_context_on_the_gpu() {
+        let dev = MockKgsl::new();
+        let mut h = Harness::new(dev.clone());
+        h.gpu.strict_unbacked = false; // ONEIOS_KGSL_SVM_FAULT_CUTOFF=0 (the S23)
+        let (sh, va, q) = ctx_with_cmd_bo(&mut h);
+        dev.avail.store(HOST_FLOOR + 4096, Ordering::SeqCst);
+        *lock(&h.gpu.room) = Room::default();
+        h.gem_new(1, 4, va + 0x20000, 8192, MSM_BO_CACHED_COHERENT, 2);
+        let made = h.gpu.create_blob(
+            1,
+            12,
+            gpu3d::BLOB_HOST3D_GUEST,
+            gpu3d::BLOB_FLAG_MAPPABLE,
+            2,
+            8192,
+            &[Entry::new(TEST_RAM_PHYS + 0x20000, 8192)],
+        );
+        assert_eq!(made, Err(Errno(libc::ENOMEM)));
+        // No lost device: the submit reaches KGSL (a read there would be a logged page fault), no fault or async
+        // error for the client.
+        h.gem_submit(1, 5, q, 7, &[(MSM_SUBMIT_BO_READ, 11)], &[(0, 0, 16)]);
+        h.gpu.submit_fence(1, 1, 70).expect("submit_fence");
+        h.gpu.waiter.flush_all();
+        assert_eq!(dev.inner.lock().unwrap().submits.len(), 1);
+        assert_eq!(h.get_param(1, sh, 6, MSM_PARAM_FAULTS), 0);
+        assert_eq!(le::u32(h.shmem_slice(sh, 64), SHMEM_ASYNC_ERROR), 0);
+        assert_eq!(h.gpu.st().unbacked_total, 1);
+    }
+
+    #[test]
+    fn a_new_bo_over_a_stale_one_takes_its_address() {
+        let dev = MockKgsl::new();
+        let mut h = Harness::new(dev.clone());
+        let (_, va, _) = ctx_with_cmd_bo(&mut h);
+        // BO 12 at va + 0x20000, then BO 13 over it while 12 is still mapped (the guest dropped 12 in its view).
+        for (seq, res, blob) in [(4u32, 12u32, 2u64), (5, 13, 3)] {
+            h.gem_new(1, seq, va + 0x20000, 8192, MSM_BO_CACHED_COHERENT, blob as u32);
+            h.gpu
+                .create_blob(
+                    1,
+                    res,
+                    gpu3d::BLOB_HOST3D_GUEST,
+                    gpu3d::BLOB_FLAG_MAPPABLE,
+                    blob,
+                    8192,
+                    &[Entry::new(TEST_RAM_PHYS + 0x20000, 8192)],
+                )
+                .expect("create BO");
+        }
+        let st = h.gpu.st();
+        let objs = &st.ctx[&1].objects;
+        assert!(objs[&12].svm.is_none(), "the stale BO let go of the address");
+        assert_eq!(objs[&13].svm.as_ref().map(|m| m.iova), Some(va + 0x20000));
+        assert_eq!(st.unbacked_total, 0);
+        drop(st);
+        assert_eq!(dev.inner.lock().unwrap().allocs.len(), 2, "the cmd BO and the new BO");
     }
 
     #[test]
