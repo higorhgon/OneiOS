@@ -142,6 +142,26 @@ struct KgslGpumemGetInfo {
     pad: [libc::c_ulong; 4],
 }
 
+/// `struct kgsl_map_user_mem`: user memory imported by address (`memtype` [`KGSL_USER_MEM_TYPE_ADDR`], `fd` -1).
+#[repr(C)]
+#[derive(Default)]
+struct KgslMapUserMem {
+    fd: libc::c_int,
+    gpuaddr: libc::c_ulong,
+    len: usize,
+    offset: usize,
+    hostptr: libc::c_ulong,
+    memtype: u32,
+    flags: u32,
+}
+
+const KGSL_USER_MEM_TYPE_ADDR: u32 = 2;
+
+#[repr(C)]
+struct KgslSharedmemFree {
+    gpuaddr: libc::c_ulong,
+}
+
 #[repr(C)]
 #[derive(Default)]
 struct KgslGpuobjInfo {
@@ -219,6 +239,8 @@ const IOCTL_KGSL_DRAWCTXT_DESTROY: u32 = iow(KGSL_IOC_TYPE, 0x14, size_of::<Kgsl
 const IOCTL_KGSL_GPUMEM_ALLOC_ID: u32 = iowr(KGSL_IOC_TYPE, 0x34, size_of::<KgslGpumemAllocId>());
 const IOCTL_KGSL_GPUMEM_FREE_ID: u32 = iowr(KGSL_IOC_TYPE, 0x35, size_of::<KgslGpumemFreeId>());
 const IOCTL_KGSL_GPUMEM_GET_INFO: u32 = iowr(KGSL_IOC_TYPE, 0x36, size_of::<KgslGpumemGetInfo>());
+const IOCTL_KGSL_MAP_USER_MEM: u32 = iowr(KGSL_IOC_TYPE, 0x15, size_of::<KgslMapUserMem>());
+const IOCTL_KGSL_SHAREDMEM_FREE: u32 = iow(KGSL_IOC_TYPE, 0x21, size_of::<KgslSharedmemFree>());
 const IOCTL_KGSL_GPUMEM_SYNC_CACHE: u32 = iow(KGSL_IOC_TYPE, 0x37, size_of::<KgslGpumemSyncCache>());
 const IOCTL_KGSL_GPUOBJ_INFO: u32 = iowr(KGSL_IOC_TYPE, 0x47, size_of::<KgslGpuobjInfo>());
 const IOCTL_KGSL_GPU_COMMAND: u32 = iowr(KGSL_IOC_TYPE, 0x4a, size_of::<KgslGpuCommand>());
@@ -366,6 +388,14 @@ pub trait KgslDev: Send + Sync {
     fn gpu_command(&self, drawctxt_id: u32, timestamp: u32, cmds: &[CmdIb]) -> Result<(), Errno>;
     fn wait_timestamp(&self, drawctxt_id: u32, timestamp: u32, timeout_ms: u32) -> Result<(), Errno>;
     fn reset_stat(&self, drawctxt_id: u32) -> Result<u32, Errno>;
+    /// Imports the process's memory `[hostptr, hostptr + len)` by address (`IOCTL_KGSL_MAP_USER_MEM`) with `flags`
+    /// (with `KGSL_MEMFLAGS_USE_CPU_MAP` the GPU address is `hostptr`); returns the object's id, freed with
+    /// [`KgslDev::free_id`]. The zero-copy route of the S23 (`ONEIOS_KGSL_SVM_ALIAS`, docs/gpu.md); a device without it
+    /// says `ENOTTY`.
+    fn map_user_mem(&self, hostptr: u64, len: u64, flags: u32) -> Result<u32, Errno> {
+        let _ = (hostptr, len, flags);
+        Err(Errno(libc::ENOTTY))
+    }
     /// The host's `MemAvailable` in bytes (`/proc/meminfo`), or `None` when it cannot be read. Every SVM buffer is
     /// host memory beside the guest's RAM, so the renderer checks it before allocating (fakes return a fixed figure).
     fn host_available(&self) -> Option<u64> {
@@ -719,6 +749,31 @@ impl KgslDev for RealKgsl {
         let _ = self.ioctl(IOCTL_KGSL_GPUMEM_FREE_ID, &mut req);
     }
 
+    fn map_user_mem(&self, hostptr: u64, len: u64, flags: u32) -> Result<u32, Errno> {
+        let len = usize::try_from(len).map_err(|_| Errno(libc::EINVAL))?;
+        let mut req = KgslMapUserMem {
+            fd: -1,
+            len,
+            hostptr: hostptr as libc::c_ulong,
+            memtype: KGSL_USER_MEM_TYPE_ADDR,
+            flags,
+            ..Default::default()
+        };
+        self.ioctl(IOCTL_KGSL_MAP_USER_MEM, &mut req)?;
+        // The id, from the GPU address (the call gives only that).
+        let mut info = KgslGpumemGetInfo { gpuaddr: req.gpuaddr, ..Default::default() };
+        if let Err(e) = self.ioctl(IOCTL_KGSL_GPUMEM_GET_INFO, &mut info) {
+            let mut free = KgslSharedmemFree { gpuaddr: req.gpuaddr };
+            let _ = self.ioctl(IOCTL_KGSL_SHAREDMEM_FREE, &mut free);
+            return Err(e);
+        }
+        if req.gpuaddr != hostptr && flags & KGSL_MEMFLAGS_USE_CPU_MAP != 0 {
+            self.free_id(info.id);
+            return Err(Errno(libc::EFAULT));
+        }
+        Ok(info.id)
+    }
+
     fn sync_cache(&self, id: u32, offset: u64, length: u64, op: u32) -> Result<(), Errno> {
         let off = usize::try_from(offset).map_err(|_| Errno(libc::EINVAL))?;
         let len = usize::try_from(length).map_err(|_| Errno(libc::EINVAL))?;
@@ -809,6 +864,8 @@ mod tests {
         assert_eq!(IOCTL_KGSL_GPUMEM_FREE_ID, 0xc008_0935);
         assert_eq!(size_of::<KgslGpumemGetInfo>(), 72);
         assert_eq!(IOCTL_KGSL_GPUMEM_GET_INFO, 0xc048_0936);
+        assert_eq!(IOCTL_KGSL_MAP_USER_MEM, 0xc030_0915);
+        assert_eq!(IOCTL_KGSL_SHAREDMEM_FREE, 0x4008_0921);
         assert_eq!(size_of::<KgslGpumemSyncCache>(), 32);
         assert_eq!(IOCTL_KGSL_GPUMEM_SYNC_CACHE, 0x4020_0937);
         assert_eq!(size_of::<KgslGpuobjInfo>(), 48);

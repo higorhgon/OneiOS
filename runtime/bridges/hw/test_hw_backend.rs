@@ -109,6 +109,7 @@ fn host_device() {
                     || v.starts_with("ONEIOS_CPU_FAST_FIRST=")
                     || v.starts_with("ONEIOS_CPU_PIN_CORE_CTL=")
                     || v.starts_with("ONEIOS_KGSL_SVM_FAULT_CUTOFF=")
+                    || v.starts_with("ONEIOS_KGSL_SVM_ALIAS=")
                     || v.starts_with("ONEIOS_CPU_ALL_P=")
                     || v.starts_with("ONEIOS_WIFI_CELL_IF_NO_WIFI="),
                 "{v}"

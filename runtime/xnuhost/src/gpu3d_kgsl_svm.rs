@@ -21,7 +21,7 @@ pub mod uapi;
 
 use std::collections::{HashMap, HashSet};
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
@@ -132,17 +132,31 @@ struct SvmMapping {
     /// 0 when not known. An upload copies only pages whose guest fingerprint differs; a write-back copies only pages
     /// whose SVM fingerprint differs (the GPU wrote them).
     hashes: Box<[AtomicU64]>,
+    /// Zero-copy ([`KgslSvm::alias_ram`]): `[iova, +size)` is the guest's own RAM pages, mapped there from the RAM's
+    /// memfd and imported by address (`map_user_mem`). Nothing is copied: the upload and the write-back are a clean
+    /// and invalidate of the CPU's caches ([`dc_civac`]); KGSL holds no memory of its own for it.
+    alias: bool,
 }
 
 impl SvmMapping {
     #[inline]
     fn needs_sync_cache(&self) -> bool {
-        self.use_writeback && !self.use_iocoherent
+        !self.alias && self.use_writeback && !self.use_iocoherent
     }
 }
 
 impl Drop for SvmMapping {
     fn drop(&mut self) {
+        if self.alias {
+            // KGSL lets go of the pages first, then the view of the guest's RAM goes.
+            if self.id != 0 {
+                self.dev.free_id(self.id);
+            }
+            // SAFETY: the maps [`KgslSvm::alloc_and_map_alias`] made over `[ptr, +mmapsize)`.
+            unsafe { libc::munmap(self.ptr as *mut libc::c_void, self.mmapsize as usize) };
+            self.live.fetch_sub(self.mmapsize, Ordering::Relaxed);
+            return;
+        }
         if self.ptr != 0 && self.mmapsize > 0 {
             self.dev.munmap_svm(self.ptr as *mut u8, self.mmapsize);
         }
@@ -150,6 +164,30 @@ impl Drop for SvmMapping {
             self.dev.free_id(self.id);
         }
         self.live.fetch_sub(self.mmapsize, Ordering::Relaxed);
+    }
+}
+
+/// `dc civac` (clean and invalidate to the point of coherency) of every cache line of `[ptr, ptr + len)`, then one
+/// `dsb sy`. On a zero-copy BO ([`SvmMapping::alias`]) the GPU does not snoop the CPU's caches (S23, `gpuctl
+/// useraddr`: an io-coherent import is not), so before a submit what the guest's CPU wrote reaches memory, and after
+/// the GPU's work the CPU reads what the GPU wrote. Linux lets EL0 run it; 16 MiB costs about 0.3 ms on the S23.
+fn dc_civac(ptr: usize, len: u64) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut at = ptr & !63;
+        let end = ptr.saturating_add(len as usize);
+        while at < end {
+            // SAFETY: a cache maintenance of a mapped address; no memory changes.
+            unsafe { std::arch::asm!("dc civac, {0}", in(reg) at, options(nostack, preserves_flags)) };
+            at += 64;
+        }
+        // SAFETY: a barrier.
+        unsafe { std::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (ptr, len);
+        std::sync::atomic::fence(Ordering::SeqCst);
     }
 }
 
@@ -344,6 +382,11 @@ fn sync_guest_to_svm_range(
         return (0, 0);
     }
     let limit = chunk.len.min(svm.size - chunk.svm_off);
+    if svm.alias {
+        // The GPU reads the guest's own pages: what its CPU wrote only has to leave the caches.
+        dc_civac(svm.ptr + chunk.svm_off as usize, limit);
+        return (0, 0);
+    }
     let need_cache = svm.needs_sync_cache();
     let mut svm_off = chunk.svm_off;
     let mut rem = limit;
@@ -466,6 +509,12 @@ fn sync_svm_to_guest_range(
         return (0, 0, 0, 0);
     }
     let limit = chunk.len.min(svm.size - chunk.svm_off);
+    if svm.alias {
+        // The GPU wrote the guest's own pages: only the CPU's stale lines go (counted as the invalidate).
+        let t0 = now_us();
+        dc_civac(svm.ptr + chunk.svm_off as usize, limit);
+        return (0, 0, now_us().saturating_sub(t0), 0);
+    }
     let inv_us = if svm.needs_sync_cache() {
         let t0 = now_us();
         let _ = svm.dev.sync_cache(svm.id, chunk.svm_off, limit, KGSL_GPUMEM_CACHE_FROM_GPU | KGSL_GPUMEM_CACHE_RANGE);
@@ -1265,6 +1314,15 @@ pub struct KgslSvm {
     live_bytes: Arc<AtomicU64>,
     room: Mutex<Room>,
     guards: Guards,
+    /// The guest RAM's memfd for zero-copy BOs (`ONEIOS_KGSL_SVM_ALIAS=1`, [`KgslSvm::enable_alias`]): each guest BO's
+    /// pages are mapped from it at the BO's GPU address and imported by address ([`KgslSvm::alloc_and_map_alias`]).
+    /// `None`: every BO is a KGSL copy synchronized by page fingerprints.
+    alias_ram: Option<std::os::fd::OwnedFd>,
+    /// Cleared when KGSL refuses the import itself (`ENOTTY`, `EINVAL`): the session goes on with copies.
+    alias_on: AtomicBool,
+    /// Guest bytes of the live zero-copy BOs (the quarantine too), and the BOs that fell back to a copy.
+    alias_live: Arc<AtomicU64>,
+    alias_fallbacks: AtomicU64,
 }
 
 /// GPU addresses the Mi A3's GPU read on every boot although no BO was there (UCHE/SP read translation faults in the
@@ -1272,6 +1330,10 @@ pub struct KgslSvm {
 /// used; each time the phone reset through TrustZone (`tz-xpu-uio`) seconds to minutes later). Turnip's VA layout is
 /// the same on every boot, so the addresses are too. Guards are mapped there at the start ([`Guards`]).
 const KNOWN_FAULT_VAS: [u64; 2] = [0x7_1505_a900, 0x7_7a5a_6000];
+/// Most runs of contiguous guest pages one zero-copy BO maps (each a VMA of xnuhost); a BO in more pieces is a copy.
+const ALIAS_MAX_RUNS: usize = 4096;
+/// `MAP_FIXED_NOREPLACE` (Linux 4.17; an older kernel places the map elsewhere, which is checked).
+const ALIAS_MAP_FIXED_NOREPLACE: libc::c_int = 0x10_0000;
 /// The largest guard; smaller windows (64 KiB, one page) are tried when BOs are near.
 const GUARD_BYTES: u64 = 1 << 20;
 /// Guards at most (each is real KGSL memory).
@@ -1287,6 +1349,13 @@ fn fault_cutoff() -> bool {
         std::env::var("ONEIOS_KGSL_SVM_FAULT_CUTOFF").ok().as_deref().map(str::trim),
         Some("0" | "off" | "false" | "no")
     )
+}
+
+/// Zero-copy BOs ([`KgslSvm::alloc_and_map_alias`]), with `ONEIOS_KGSL_SVM_ALIAS=1` (the `galaxy-s23` host row): the
+/// S23 has no udmabuf, and its KGSL takes the guest RAM's memfd by address (`gpuctl useraddr`, 2026-12-09). Off
+/// elsewhere: not tried on the Mi A3, whose GPU faults reset the phone.
+fn alias_wanted() -> bool {
+    matches!(std::env::var("ONEIOS_KGSL_SVM_ALIAS").ok().as_deref().map(str::trim), Some("1" | "on" | "true" | "yes"))
 }
 
 /// KGSL's own lines that follow one of our page faults in the kernel log (the faulting block, the context, the nearby
@@ -1393,6 +1462,7 @@ impl Guards {
             dev: self.dev.clone(),
             live: self.live.clone(),
             hashes: Box::new([]),
+            alias: false,
         }));
         Some((base, len))
     }
@@ -1486,7 +1556,7 @@ fn watch_gpu_faults(st: Arc<Mutex<State>>, log: LogFn, va_start: u64, slice_size
 /// Opens `/dev/kgsl-3d0` and creates a boxed [`KgslSvm`] renderer implementing [`Gpu3d`].
 #[allow(clippy::too_many_arguments)]
 pub fn open(
-    _ram_fd: RawFd,
+    ram_fd: RawFd,
     ram_phys: u64,
     ram_size: u64,
     pool_host: *mut u8,
@@ -1495,7 +1565,29 @@ pub fn open(
     log: LogFn,
 ) -> Result<Box<dyn Gpu3d>, String> {
     let dev: Arc<dyn KgslDev> = Arc::new(RealKgsl::open()?);
-    let renderer = open_with_dev(dev, ram_phys, ram_size, pool_host, pool_pa, pool_size, log)?;
+    let mut renderer = open_with_dev(dev, ram_phys, ram_size, pool_host, pool_pa, pool_size, log)?;
+    if alias_wanted() {
+        let dup = if ram_fd < 0 {
+            Err(std::io::Error::from_raw_os_error(libc::EBADF))
+        } else {
+            // SAFETY: `ram_fd` is the guest RAM's memfd, open for the session; a duplicate is kept.
+            unsafe { std::os::fd::BorrowedFd::borrow_raw(ram_fd) }.try_clone_to_owned()
+        };
+        match dup {
+            Ok(fd) => {
+                renderer.enable_alias(fd);
+                log(
+                    1,
+                    "gpu: kgsl-svm: zero-copy on (ONEIOS_KGSL_SVM_ALIAS=1): each guest BO is its own RAM pages at its \
+                     GPU address, imported by address; a cache clean and invalidate instead of the copies",
+                );
+            }
+            Err(e) => log(
+                0,
+                &format!("gpu: kgsl-svm: zero-copy off: no guest RAM descriptor ({})", xh_core::sys::error_text(&e)),
+            ),
+        }
+    }
     let guards = renderer.guards.clone();
     {
         let mut st = renderer.st();
@@ -1621,6 +1713,10 @@ pub fn open_with_dev(
         guards,
         live_bytes,
         room: Mutex::new(Room::default()),
+        alias_ram: None,
+        alias_on: AtomicBool::new(false),
+        alias_live: Arc::new(AtomicU64::new(0)),
+        alias_fallbacks: AtomicU64::new(0),
     })
 }
 
@@ -1905,7 +2001,176 @@ impl KgslSvm {
             dev: self.dev.clone(),
             live: self.live_bytes.clone(),
             hashes: (0..alloc_size.div_ceil(PAGE_SIZE)).map(|_| AtomicU64::new(0)).collect(),
+            alias: false,
         }))
+    }
+
+    /// Turns zero-copy BOs on ([`KgslSvm::alloc_and_map_alias`]); `ram` is the guest RAM's memfd, kept for the
+    /// session.
+    pub fn enable_alias(&mut self, ram: std::os::fd::OwnedFd) {
+        self.alias_ram = Some(ram);
+        self.alias_on.store(true, Ordering::Relaxed);
+    }
+
+    /// A zero-copy BO: the guest's own pages of `entries` (the first `alloc_size` bytes) mapped from the RAM's memfd
+    /// at `[iova, +alloc_size)` in order, cleaned out of the CPU's caches, and imported there by address with cpu-map,
+    /// so the GPU's address is the CPU's and the GPU reads and writes guest RAM itself (`gpuctl useraddr`, S23,
+    /// 2026-12-09). Errors: `E2BIG` (entries shorter than the BO, or in more than [`ALIAS_MAX_RUNS`] runs), an
+    /// `mmap` error, or KGSL's (`Err((e, true))`: the import itself was refused).
+    fn alloc_and_map_alias(
+        &self,
+        ctx_id: u32,
+        alloc_size: u64,
+        iova: u64,
+        gpu_readonly: bool,
+        entries: &[Entry],
+    ) -> Result<Arc<SvmMapping>, (Errno, bool)> {
+        use std::os::fd::AsRawFd;
+        let Some(ram) = self.alias_ram.as_ref() else { return Err((Errno(libc::ENOTTY), false)) };
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        let mut total = 0u64;
+        for e in entries {
+            if total >= alloc_size {
+                break;
+            }
+            let len = u64::from(e.length);
+            if len == 0
+                || (e.addr | len) & (PAGE_SIZE - 1) != 0
+                || e.addr < self.ram_phys
+                || e.addr - self.ram_phys > self.ram_size
+                || len > self.ram_size - (e.addr - self.ram_phys)
+            {
+                return Err((Errno(libc::EINVAL), false));
+            }
+            let len = len.min(alloc_size - total);
+            let off = e.addr - self.ram_phys;
+            match runs.last_mut() {
+                Some((o, l)) if *o + *l == off => *l += len,
+                _ => runs.push((off, len)),
+            }
+            total += len;
+        }
+        if total < alloc_size || alloc_size & (PAGE_SIZE - 1) != 0 || runs.len() > ALIAS_MAX_RUNS {
+            return Err((Errno(libc::E2BIG), false));
+        }
+
+        self.clear_overlapping_va(ctx_id, iova, alloc_size);
+        self.evict_guards(iova, alloc_size);
+        let map_all = || -> Result<(), Errno> {
+            let mut at = iova;
+            for &(off, len) in &runs {
+                // SAFETY: a shared map of the RAM memfd at a fixed address that never replaces a map
+                // (MAP_FIXED_NOREPLACE); undone below on any failure, and by the BO's `Drop`.
+                let p = unsafe {
+                    libc::mmap(
+                        at as *mut libc::c_void,
+                        len as usize,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_SHARED | ALIAS_MAP_FIXED_NOREPLACE,
+                        ram.as_raw_fd(),
+                        off as libc::off_t,
+                    )
+                };
+                if p as u64 != at {
+                    let e = if p == libc::MAP_FAILED {
+                        Errno(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::ENOMEM))
+                    } else {
+                        // An old kernel without MAP_FIXED_NOREPLACE placed it elsewhere: something is at `at`.
+                        // SAFETY: the map just made.
+                        unsafe { libc::munmap(p, len as usize) };
+                        Errno(libc::EEXIST)
+                    };
+                    if at > iova {
+                        // SAFETY: the maps made above, `[iova, at)`.
+                        unsafe { libc::munmap(iova as *mut libc::c_void, (at - iova) as usize) };
+                    }
+                    return Err(e);
+                }
+                at += len;
+            }
+            Ok(())
+        };
+        match map_all() {
+            Err(Errno(libc::EEXIST)) => {
+                // A retired mapping of this context may still sit there: as the copy path does, flush and retry once.
+                self.flush_ctx(ctx_id);
+                map_all().map_err(|e| (e, false))?;
+            }
+            r => r.map_err(|e| (e, false))?,
+        }
+        // What the guest's CPU wrote there before (its kernel zeroing the pages, a reused buffer) leaves the caches
+        // now: a dirty line evicted later would overwrite what the GPU wrote.
+        dc_civac(iova as usize, alloc_size);
+        let mut flags = KGSL_MEMFLAGS_USE_CPU_MAP;
+        if gpu_readonly {
+            flags |= KGSL_MEMFLAGS_GPUREADONLY;
+        }
+        let id = match self.dev.map_user_mem(iova, alloc_size, flags) {
+            Ok(id) => id,
+            Err(e) => {
+                // SAFETY: the maps made above.
+                unsafe { libc::munmap(iova as *mut libc::c_void, alloc_size as usize) };
+                return Err((e, true));
+            }
+        };
+        self.alias_live.fetch_add(alloc_size, Ordering::Relaxed);
+        if let Some(c) = self.st().ctx.get_mut(&ctx_id) {
+            c.unbacked.retain(|&(a, l)| !ranges_overlap(a, l, iova, alloc_size));
+        }
+        Ok(Arc::new(SvmMapping {
+            id,
+            iova,
+            ptr: iova as usize,
+            mmapsize: alloc_size,
+            size: alloc_size,
+            use_writeback: false,
+            use_iocoherent: false,
+            dev: self.dev.clone(),
+            live: self.alias_live.clone(),
+            hashes: Box::new([]),
+            alias: true,
+        }))
+    }
+
+    /// A BO's GPU memory: zero-copy when it is on and the BO is guest RAM ([`KgslSvm::alloc_and_map_alias`]), a KGSL
+    /// copy otherwise or when that fails (counted; KGSL refusing the import itself turns zero-copy off for the
+    /// session, said once).
+    fn map_bo(
+        &self,
+        ctx_id: u32,
+        alloc_size: u64,
+        iova: u64,
+        gpu_readonly: bool,
+        entries: Option<&[Entry]>,
+    ) -> Result<Arc<SvmMapping>, Errno> {
+        if let Some(entries) = entries.filter(|_| self.alias_on.load(Ordering::Relaxed)) {
+            match self.alloc_and_map_alias(ctx_id, alloc_size, iova, gpu_readonly, entries) {
+                Ok(m) => return Ok(m),
+                Err((e, kgsl)) => {
+                    let n = self.alias_fallbacks.fetch_add(1, Ordering::Relaxed) + 1;
+                    if kgsl && matches!(e.0, libc::ENOTTY | libc::EINVAL | libc::EFAULT) {
+                        if self.alias_on.swap(false, Ordering::Relaxed) {
+                            (self.log)(
+                                0,
+                                &format!(
+                                    "gpu: kgsl-svm: zero-copy off: KGSL refused guest RAM by address ({e}) for a \
+                                     {} KiB BO at 0x{iova:x}; every BO is a copy from now on",
+                                    alloc_size >> 10
+                                ),
+                            );
+                        }
+                    } else if n <= 8 || n % 100 == 0 {
+                        err!(
+                            self,
+                            "gpu: kgsl-svm: context {ctx_id}: a {} KiB BO at 0x{iova:x} copied, not zero-copy ({e}{}; {n} so far)",
+                            alloc_size >> 10,
+                            if kgsl { ", KGSL" } else { "" }
+                        );
+                    }
+                }
+            }
+        }
+        self.alloc_and_map_svm(ctx_id, alloc_size, iova, gpu_readonly)
     }
 
     /// Maps a guard at each [`KNOWN_FAULT_VAS`] address that neither a guard nor a BO covers (real devices only: the
@@ -2205,13 +2470,18 @@ impl KgslSvm {
             AlreadyMapped,
             Unmap(Option<Arc<SvmMapping>>),
             OutOfSlice(u64),
-            Map { alloc_size: u64, gpu_readonly: bool, old_svm: Option<Arc<SvmMapping>> },
+            Map { alloc_size: u64, gpu_readonly: bool, old_svm: Option<Arc<SvmMapping>>, entries: Option<Arc<[Entry]>> },
         }
 
         // The BO's old write-back ownership, ended (outside `st`) when its mapping goes or moves.
         let mut ended: Option<Arc<BoLife>> = None;
         let plan = {
             let mut st = self.st();
+            // The BO's guest pages, for a zero-copy mapping ([`KgslSvm::map_bo`]).
+            let entries = match st.res.get(&res_id).map(|r| &r.kind) {
+                Some(ResKind::Guest { entries, .. }) => Some(entries.clone()),
+                _ => None,
+            };
             let c = st.ctx.get_mut(&ctx_id).ok_or(Errno(libc::EINVAL))?;
             let busy = c.has_busy_work();
             let (slice_base, slice_size) = (c.va_slice_base, c.va_slice_size);
@@ -2267,7 +2537,7 @@ impl KgslSvm {
                 } else {
                     old
                 };
-                Plan::Map { alloc_size, gpu_readonly, old_svm: drop_old }
+                Plan::Map { alloc_size, gpu_readonly, old_svm: drop_old, entries }
             }
         };
         if let Some(life) = ended {
@@ -2284,9 +2554,9 @@ impl KgslSvm {
                 drop(old);
                 Ok(None)
             }
-            Plan::Map { alloc_size, gpu_readonly, old_svm } => {
+            Plan::Map { alloc_size, gpu_readonly, old_svm, entries } => {
                 drop(old_svm);
-                match self.alloc_and_map_svm(ctx_id, alloc_size, iova, gpu_readonly) {
+                match self.map_bo(ctx_id, alloc_size, iova, gpu_readonly, entries.as_deref()) {
                     Ok(svm) => {
                         let mut st = self.st();
                         if let Some(bo) = st.ctx.get_mut(&ctx_id).and_then(|c| c.objects.get_mut(&res_id)) {
@@ -2387,7 +2657,12 @@ impl KgslSvm {
             write_guest_entries(&entries, self.ram_host, self.ram_phys, self.ram_size, off, payload);
         }
         if let Some(svm) = svm {
-            if off + upload_len as u64 <= svm.size && svm.ptr != 0 {
+            if svm.alias {
+                // The BO is the guest pages just written: they only have to leave the CPU's caches for the GPU.
+                if off + upload_len as u64 <= svm.size {
+                    dc_civac(svm.ptr + off as usize, upload_len as u64);
+                }
+            } else if off + upload_len as u64 <= svm.size && svm.ptr != 0 {
                 // SAFETY: `off + upload_len <= svm.size` checked above; `svm` is pinned by `Arc`.
                 unsafe {
                     std::ptr::copy_nonoverlapping(payload.as_ptr(), (svm.ptr + off as usize) as *mut u8, upload_len);
@@ -2746,6 +3021,16 @@ impl KgslSvm {
             self.telemetry.gone_bos.load(Ordering::Relaxed),
             self.telemetry.gone_bytes.load(Ordering::Relaxed) >> 10,
         );
+        let safety = if self.alias_ram.is_some() {
+            format!(
+                "{safety}; zero-copy {} ({} MiB of guest RAM imported), BOs copied instead {}",
+                if self.alias_on.load(Ordering::Relaxed) { "on" } else { "off (KGSL refused the import)" },
+                self.alias_live.load(Ordering::Relaxed) >> 20,
+                self.alias_fallbacks.load(Ordering::Relaxed),
+            )
+        } else {
+            safety
+        };
         drop(st);
 
         if fences_n != 0 || submits != 0 {
@@ -3126,7 +3411,7 @@ impl Gpu3d for KgslSvm {
 
                 // Allocate and map the KGSL SVM object outside `self.st` so overlapping retired VAs can flush cleanly.
                 let svm = if gem.iova != 0 {
-                    match self.alloc_and_map_svm(ctx_id, alloc_size, gem.iova, gpu_readonly) {
+                    match self.map_bo(ctx_id, alloc_size, gem.iova, gpu_readonly, Some(entries)) {
                         Ok(m) => Some(m),
                         Err(e) => {
                             // The guest chose `gem.iova` at GEM_NEW and may already name it in command streams.
@@ -3376,6 +3661,10 @@ mod tests {
         submits: Vec<(u32, u32, Vec<CmdIb>)>,
         /// Optional hook executed during `gpu_command`: receives `(cmds, &mut allocs)` to simulate GPU shader writes.
         on_submit: Option<SubmitHook>,
+        /// Imports by address (`map_user_mem`): `(id, hostptr, len, flags)`.
+        user_mems: Vec<(u32, u64, u64, u32)>,
+        /// Errno every `map_user_mem` returns (0: imported).
+        user_mem_err: i32,
     }
 
     impl MockKgsl {
@@ -3480,6 +3769,7 @@ mod tests {
         fn free_id(&self, id: u32) {
             let mut g = self.inner.lock().unwrap();
             g.mapped_vas.retain(|&(mid, _, _)| mid != id);
+            g.user_mems.retain(|&(mid, ..)| mid != id);
             g.allocs.remove(&id);
         }
 
@@ -3536,6 +3826,16 @@ mod tests {
         fn host_available(&self) -> Option<u64> {
             Some(self.avail.load(Ordering::SeqCst))
         }
+
+        fn map_user_mem(&self, hostptr: u64, len: u64, flags: u32) -> Result<u32, Errno> {
+            let mut g = self.inner.lock().unwrap();
+            if g.user_mem_err != 0 {
+                return Err(Errno(g.user_mem_err));
+            }
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            g.user_mems.push((id, hostptr, len, flags));
+            Ok(id)
+        }
     }
 
     struct Harness {
@@ -3543,6 +3843,21 @@ mod tests {
         ram_ptr: *mut u8,
         dev: Arc<MockKgsl>,
         gpu: KgslSvm,
+        /// The guest RAM as a memfd ([`Harness::with_alias`]); after `gpu`, so it is unmapped after the renderer.
+        _memfd_ram: Option<MemfdRam>,
+    }
+
+    /// A shared map of a guest RAM memfd, as xnuhost's.
+    struct MemfdRam {
+        ptr: *mut u8,
+        len: usize,
+    }
+
+    impl Drop for MemfdRam {
+        fn drop(&mut self) {
+            // SAFETY: the map made by [`Harness::with_alias`].
+            unsafe { libc::munmap(self.ptr.cast(), self.len) };
+        }
     }
 
     impl Harness {
@@ -3561,7 +3876,46 @@ mod tests {
                 silent_log,
             )
             .expect("open_with_dev");
-            Self { _ram: ram, ram_ptr, dev, gpu }
+            Self { _ram: ram, ram_ptr, dev, gpu, _memfd_ram: None }
+        }
+
+        /// The renderer over guest RAM in a memfd, zero-copy on ([`KgslSvm::enable_alias`]).
+        fn with_alias(dev: Arc<MockKgsl>) -> Self {
+            use std::os::fd::AsRawFd;
+            let fd = xh_core::fd::sealed_memfd(c"test-guest-ram", 0, TEST_RAM_SIZE).expect("memfd");
+            // SAFETY: a new shared map of the whole memfd; unmapped by `MemfdRam`.
+            let p = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    TEST_RAM_SIZE as usize,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    fd.as_raw_fd(),
+                    0,
+                )
+            };
+            assert_ne!(p, libc::MAP_FAILED);
+            let ram_ptr = p.cast::<u8>();
+            // SAFETY: `TEST_POOL_OFF + TEST_POOL_SIZE <= TEST_RAM_SIZE`.
+            let pool_host = unsafe { ram_ptr.add(TEST_POOL_OFF as usize) };
+            let mut gpu = open_with_dev(
+                dev.clone(),
+                TEST_RAM_PHYS,
+                TEST_RAM_SIZE,
+                pool_host,
+                TEST_RAM_PHYS + TEST_POOL_OFF,
+                TEST_POOL_SIZE,
+                silent_log,
+            )
+            .expect("open_with_dev");
+            gpu.enable_alias(fd);
+            Self {
+                _ram: Box::new([]),
+                ram_ptr,
+                dev,
+                gpu,
+                _memfd_ram: Some(MemfdRam { ptr: ram_ptr, len: TEST_RAM_SIZE as usize }),
+            }
         }
 
         fn guest_slice(&self, off: u64, len: usize) -> &[u8] {
@@ -5020,6 +5374,115 @@ mod tests {
     }
 
     #[test]
+    fn zero_copy_bos_are_guest_ram_at_their_gpu_address_with_no_copy() {
+        let dev = MockKgsl::new();
+        let mut h = Harness::with_alias(dev.clone());
+        let shmem_off = h.open_ctx(1, 10);
+        let va_start = h.get_param(1, shmem_off, 1, MSM_PARAM_VA_START);
+        let q = h.submitqueue_new(1, shmem_off, 2);
+
+        // Three pages in two runs of guest RAM, the later one first (as a buffer's pages lie in the RAM).
+        let bo_iova = va_start + 0x10_0000;
+        h.gem_new(1, 3, bo_iova, 3 * 4096, MSM_BO_CACHED_COHERENT, 1);
+        h.gpu
+            .create_blob(
+                1,
+                11,
+                gpu3d::BLOB_HOST3D_GUEST,
+                gpu3d::BLOB_FLAG_MAPPABLE,
+                1,
+                3 * 4096,
+                &[Entry::new(TEST_RAM_PHYS + 0x3_0000, 4096), Entry::new(TEST_RAM_PHYS + 0x1_0000, 8192)],
+            )
+            .expect("create BO");
+        {
+            let g = dev.inner.lock().unwrap();
+            assert!(g.allocs.is_empty(), "a zero-copy BO takes no KGSL memory of its own");
+            assert_eq!(g.user_mems.len(), 1);
+            let (_, hostptr, len, flags) = g.user_mems[0];
+            assert_eq!((hostptr, len), (bo_iova, 3 * 4096), "imported at its GPU address, its whole size");
+            assert_ne!(flags & KGSL_MEMFLAGS_USE_CPU_MAP, 0, "the GPU's address is the CPU's");
+        }
+        assert_eq!(h.gpu.alias_live.load(Ordering::Relaxed), 3 * 4096);
+
+        // The BO is the guest's pages, in the entries' order.
+        le::put_u32(h.guest_slice_mut(0x3_0000, 4), 0, 0x7000_cafe);
+        le::put_u32(h.guest_slice_mut(0x1_1000, 4), 0, 0x1234_5678);
+        // SAFETY: `[bo_iova, +3 pages)` is mapped by the renderer while the BO lives.
+        let at = |off: u64| unsafe { std::ptr::read_volatile((bo_iova + off) as *const u32) };
+        assert_eq!(at(0), 0x7000_cafe);
+        assert_eq!(at(2 * 4096), 0x1234_5678);
+
+        // The "GPU" reads the command at the BO's address and writes into its last page: no copy either way.
+        dev.set_on_submit(move |cmds, _| {
+            assert_eq!(cmds[0].gpuaddr, bo_iova);
+            // SAFETY: as above.
+            unsafe {
+                assert_eq!(std::ptr::read_volatile(bo_iova as *const u32), 0x7000_cafe);
+                std::ptr::write_volatile((bo_iova + 2 * 4096 + 4) as *mut u32, 0xdead_beef);
+            }
+        });
+        h.gem_submit(1, 4, q, 7, &[(MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE, 11)], &[(0, 0, 16)]);
+        h.gpu.submit_fence(1, 1, 42).expect("submit_fence");
+        h.gpu.waiter.flush_all();
+        assert_eq!(le::u32(h.guest_slice(0x1_1004, 4), 0), 0xdead_beef, "the GPU wrote guest RAM itself");
+        let t = &h.gpu.telemetry;
+        assert_eq!(t.upload_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(t.download_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(t.scan_bytes.load(Ordering::Relaxed), 0, "no page is fingerprinted");
+
+        // The guest drops the address: KGSL lets go, the view of the guest's RAM goes, the guest's data stays.
+        h.gem_set_iova(1, 5, 11, 0);
+        assert!(dev.inner.lock().unwrap().user_mems.is_empty());
+        assert_eq!(h.gpu.alias_live.load(Ordering::Relaxed), 0);
+        // SAFETY: a map that never replaces one: it lands at `bo_iova` only if the BO's view is gone; unmapped here.
+        let p = unsafe {
+            libc::mmap(
+                bo_iova as *mut libc::c_void,
+                4096,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | ALIAS_MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
+        };
+        assert_eq!(p as u64, bo_iova, "the BO's view of the guest's RAM is unmapped");
+        // SAFETY: the map just made.
+        unsafe { libc::munmap(p, 4096) };
+        assert_eq!(le::u32(h.guest_slice(0x3_0000, 4), 0), 0x7000_cafe);
+    }
+
+    #[test]
+    fn a_refused_import_turns_zero_copy_off_and_buffers_are_copies() {
+        let dev = MockKgsl::new();
+        dev.inner.lock().unwrap().user_mem_err = libc::EINVAL;
+        let mut h = Harness::with_alias(dev.clone());
+        let shmem_off = h.open_ctx(1, 10);
+        let va_start = h.get_param(1, shmem_off, 1, MSM_PARAM_VA_START);
+        for (i, res) in [11u32, 12].into_iter().enumerate() {
+            let iova = va_start + 0x10_0000 * (i as u64 + 1);
+            h.gem_new(1, 3 + i as u32, iova, 8192, MSM_BO_CACHED_COHERENT, res);
+            h.gpu
+                .create_blob(
+                    1,
+                    res,
+                    gpu3d::BLOB_HOST3D_GUEST,
+                    gpu3d::BLOB_FLAG_MAPPABLE,
+                    u64::from(res),
+                    8192,
+                    &[Entry::new(TEST_RAM_PHYS + 0x1_0000 * (i as u64 + 1), 8192)],
+                )
+                .expect("create BO");
+        }
+        let g = dev.inner.lock().unwrap();
+        assert_eq!(g.allocs.len(), 2, "both BOs are KGSL copies");
+        assert!(g.user_mems.is_empty());
+        assert!(!h.gpu.alias_on.load(Ordering::Relaxed), "zero-copy is off for the session");
+        assert_eq!(h.gpu.alias_fallbacks.load(Ordering::Relaxed), 1, "the second BO did not try");
+        assert_eq!(h.gpu.alias_live.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
     #[ignore]
     fn bench_sync_guest_to_svm() {
         use std::hint::black_box;
@@ -5048,6 +5511,7 @@ mod tests {
             dev: dev.clone(),
             live,
             hashes: (0..(SIZE / PAGE_SIZE)).map(|_| AtomicU64::new(0)).collect(),
+            alias: false,
         };
         let ram = GuestRam { host: guest.as_ptr() as usize, phys: TEST_RAM_PHYS, size: SIZE };
         let entries = [Entry::new(TEST_RAM_PHYS, SIZE as u32)];

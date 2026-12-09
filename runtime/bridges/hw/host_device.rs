@@ -589,7 +589,15 @@ static TABLE: [HostDevice; 11] = [
         // ONEIOS_KGSL_SVM_FAULT_CUTOFF=0: the S23 has no /dev/udmabuf, so the KGSL SVM renderer runs, and its GPU page
         // faults cut backboardd off the GPU every 45-60 s (a Lock Screen respawn loop, issue 186); KGSL does not halt
         // on them here (ft_pagefault_policy=0x0) and the 2026-12-09 session had 15+ faults with no reset.
-        env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1", "ONEIOS_KGSL_SVM_FAULT_CUTOFF=0"],
+        // ONEIOS_KGSL_SVM_ALIAS=1: zero-copy BOs (docs/gpu.md, docs/s23.md): each guest BO is its own RAM pages mapped at
+        // its GPU address and imported by address (IOCTL_KGSL_MAP_USER_MEM, `gpuctl useraddr` 2026-12-09), with a cache
+        // clean and invalidate instead of the copies and the page scan. Rollback: ONEIOS_KGSL_SVM_ALIAS=0.
+        env: &[
+            "ONEIOS_CPU_FAST_FIRST=1",
+            "ONEIOS_CPU_PIN_CORE_CTL=1",
+            "ONEIOS_KGSL_SVM_FAULT_CUTOFF=0",
+            "ONEIOS_KGSL_SVM_ALIAS=1",
+        ],
         takeover: true,
     },
 ];

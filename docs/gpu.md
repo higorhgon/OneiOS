@@ -741,6 +741,27 @@ Host tests: `page_hash_sees_every_byte_and_is_never_zero`,
 `a_cpu_write_during_a_submit_survives_the_write_back_of_pages_the_gpu_did_not_write`,
 `unchanged_pages_are_neither_uploaded_nor_written_back`.
 
+**Zero-copy BOs (2026-12-09; host-tested, booted once on an S23).** With `ONEIOS_KGSL_SVM_ALIAS=1` (set by the
+`galaxy-s23` host row's env; off everywhere else, untried on the Mi A3; rollback `ONEIOS_KGSL_SVM_ALIAS=0`) a guest
+BO (`HOST3D_GUEST`) is not a KGSL copy: its guest pages are mapped from the RAM memfd at its GPU address, in its
+entries' order (`MAP_FIXED_NOREPLACE`), and that range is imported by `IOCTL_KGSL_MAP_USER_MEM` with
+`KGSL_MEMFLAGS_USE_CPU_MAP`, so the GPU's address is the CPU's and the GPU reads and writes the guest's RAM
+(`KgslSvm::alloc_and_map_alias`; the KGSL calls `KgslDev::map_user_mem`, `GPUMEM_GET_INFO` for the id). The
+import is not coherent on the S23 (`gpuctl useraddr`), so the upload of such a BO is a `dc civac` of its lines
+before the submit, and its write-back a `dc civac` after the fence (the same 1 MiB chunks over the 4 sync threads);
+the BO's lines are also cleaned once when it is mapped, and after a `GEM_UPLOAD` into it. No page is fingerprinted
+and KGSL holds no memory for it. A BO falls back to a copy when its entries come in more than 4096 runs of pages
+(`ALIAS_MAX_RUNS`, each run one VMA of xnuhost), when its address is taken, or when the import fails; KGSL refusing
+the import itself (`ENOTTY`, `EINVAL`, `EFAULT`) turns zero-copy off for the session. Lines:
+`gpu: kgsl-svm: zero-copy on (ONEIOS_KGSL_SVM_ALIAS=1) ...` at the start; `gpu: kgsl-svm: context N: a K KiB BO at A
+copied, not zero-copy (error; N so far)` (the first 8, then every 100th); `gpu: kgsl-svm: zero-copy off: KGSL refused
+guest RAM by address ...` once; and the 10 s line ends with `zero-copy on (M MiB of guest RAM imported), BOs copied
+instead N`, its `inv` being the cache invalidate after the fence. Host tests:
+`zero_copy_bos_are_guest_ram_at_their_gpu_address_with_no_copy`,
+`a_refused_import_turns_zero_copy_off_and_buffers_are_copies`. On the S23's sixth boot ([s23.md](s23.md)): no copy
+and no scan, up 9.3 -> 1.2 ms and dl 4.8 -> 0 ms per fence, frames p50 42-50 -> 21 ms, but stalls remain (iOS's hangs,
+the host CPU near its limit).
+
 **The repeated GPU page faults at fixed addresses (2026-12-01; root cause not found, containment host-tested, not
 booted).** With the change above staged, the console again showed `GPU PAGE FAULT` five times (673.39 s to 682.0 s)
 at exactly the first reset's addresses:
@@ -1331,7 +1352,8 @@ runs the amdgpu renderer's self-test instead (not part of the run of all): the s
   - Costs: an import and free of 16 MiB about 2.9 ms; one clean and invalidate of 16 MiB 287 us on one thread
     (about 3.8 ms for 210 MiB, the fifth boot's scan per submit; a barrier per line instead of one per range: 32 ms).
   - So the SVM renderer could map each guest buffer's own pages at its GPU address and import them, with no copy and
-    no scan: a cache clean and invalidate of the buffers before each submit and after its fence instead. Not built.
+    no scan: a cache clean and invalidate of the buffers before each submit and after its fence instead. Built:
+    "Zero-copy BOs" (section 2.4e).
 - `gpuctl probe` opens KGSL through drm2kgsl and prints the capset a guest would get (expect chip `0x43051400`, the
   Adreno 750, and on this phone `GPU addresses 0x4000000000 + 192 GiB`, not 256).
 - `gpuctl submit` does what one guest context does: the context, its response buffer from the pool, `GET_PARAM`
