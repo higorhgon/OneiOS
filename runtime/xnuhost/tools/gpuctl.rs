@@ -18,6 +18,12 @@
 //!                     imported, mapped, a GFX NOP IB run, its fence waited for), then the same through the amdgpu
 //!                     renderer's own calls (capset, context, shmem, GEM_NEW and a blob of 3 udmabufs, BO_VA_OP,
 //!                     CS_SUBMIT, the virtio fence retired); "gpu: self-test: PASS ..." lines, then "ok" or the FAIL line
+//!   gpuctl heap       (not in the run of all) the zero-copy route for a kernel without udmabuf, the guest's RAM as
+//!                     memory KGSL can bind by ranges: a /dev/dma_heap/system buffer (1 and 2 GiB allocations timed)
+//!                     imported once, then KGSL's own object (1 and 2 GiB, cached, IO-coherent; the CPU's write speed
+//!                     through each); ranges of each bound into a VBO at offsets of their own, a GPU write and a GPU copy
+//!                     read back through the CPU's map; the S23's import bug (it maps length - child_offset) and its
+//!                     limit; what one bind and unbind cost. PASS when either memory works
 //! It stands where virtio_gpu.rs stands in xnuhost: the same renderer (gpu3d_kgsl.rs), a memfd of its own as the guest's
 //! RAM. Each step prints what it found; the last line is "ok" or the step that failed and why. Nothing is left behind:
 //! the KGSL contexts and the memory go with the process.
@@ -811,6 +817,600 @@ fn routes(alone: bool) -> bool {
     false
 }
 
+// ---- heap: guest RAM from a DMA heap, bound by ranges (the zero-copy route without udmabuf) -------------------------
+// A kernel without /dev/udmabuf (Galaxy S23: CONFIG_UDMABUF unset) leaves xnuhost the SVM renderer, which copies and
+// scans the guest's buffers at every submit. The other way to give KGSL the guest's own pages: the guest's RAM itself
+// is a /dev/dma_heap/system buffer (mapped by xnuhost as its RAM), imported once into KGSL, and each guest buffer is a
+// range of it bound into a VBO at the GPU address the guest gave it. This step checks each piece of that on the phone.
+const HEAP_BUF_BYTES: u64 = 256 << 20;
+const HEAP_SIZES: [u64; 3] = [64 << 20, 1 << 30, 2 << 30];
+
+fn heap_child(_: u64) -> i32 {
+    let path = "/dev/dma_heap/system";
+    let kgsl = match open("/dev/kgsl-3d0", true) {
+        Ok(fd) => fd,
+        Err(e) => {
+            println!("  /dev/kgsl-3d0: {}", error_text(&e));
+            return 3;
+        }
+    };
+    let kgsl = kgsl.as_fd();
+    // 1. Sizes a guest's RAM needs: one allocation each, its time; freed at once.
+    for size in HEAP_SIZES {
+        let t = Instant::now();
+        match a_heap(path, size) {
+            Ok(buf) => {
+                let took = t.elapsed();
+                drop(buf);
+                println!("  {path} {:>5} MiB in one buffer: PASS in {} ms", size >> 20, took.as_millis());
+            }
+            Err(e) => println!("  {path} {:>5} MiB in one buffer: FAIL {}", size >> 20, why(&e)),
+        }
+    }
+    // 2. One buffer as the guest's RAM: the CPU's map, KGSL's object of all of it.
+    let buf = match a_heap(path, HEAP_BUF_BYTES) {
+        Ok(b) => b,
+        Err(e) => {
+            println!("  FAIL the {} MiB buffer: {}", HEAP_BUF_BYTES >> 20, why(&e));
+            return 1;
+        }
+    };
+    // SAFETY: a shared map of the whole dma-buf; unmapped at the end of this child.
+    let cpu = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            HEAP_BUF_BYTES as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            buf.as_raw_fd(),
+            0,
+        )
+    };
+    if cpu == libc::MAP_FAILED {
+        println!("  FAIL mmap of the buffer: {}", why(&io::Error::last_os_error()));
+        return 1;
+    }
+    let cpu = cpu as *mut u8;
+    let child = match k_import(kgsl, buf.as_fd()) {
+        Ok(id) => id,
+        Err(e) => {
+            println!("  FAIL GPUOBJ_IMPORT of the {} MiB buffer: {}", HEAP_BUF_BYTES >> 20, why(&e));
+            return 1;
+        }
+    };
+    println!("  PASS the {} MiB buffer mapped by the CPU and imported once (id {child})", HEAP_BUF_BYTES >> 20);
+    // 3. Ranges of it bound into a VBO at offsets of their own (as a guest's buffers would be).
+    let (vbo, base) = match k_vbo(kgsl, 4 << 30, 0) {
+        Ok(v) => v,
+        Err(e) => {
+            println!("  FAIL a 4 GiB VBO: {}", why(&e));
+            return 1;
+        }
+    };
+    // (offset in the buffer, place in the VBO, length)
+    let ranges: [(u64, u64, u64); 3] = [(0, 0, 1 << 20), (100 << 20, 16 << 20, 1 << 20), (255 << 20, 1 << 30, 1 << 20)];
+    let bind = |op: u32, child_offset: u64, target_offset: u64, length: u64| {
+        let mut range = KRange { child_offset, target_offset, length, child_id: child, op };
+        let mut b = KRanges {
+            ranges: &mut range as *mut KRange as u64,
+            nents: 1,
+            size: std::mem::size_of::<KRange>() as u32,
+            id: vbo,
+            ..Default::default()
+        };
+        ioctl(kgsl, K_BIND, &mut b)
+    };
+    let mut bound = true;
+    for &(at, to, len) in &ranges {
+        match bind(1, at, to, len) {
+            Ok(()) => println!("  PASS bind buffer+{} MiB at VBO+{} MiB ({} KiB)", at >> 20, to >> 20, len >> 10),
+            Err(e) => {
+                println!("  FAIL bind buffer+{} MiB at VBO+{} MiB: {}", at >> 20, to >> 20, why(&e));
+                bound = false;
+            }
+        }
+    }
+    // 4. The GPU writes into one range and copies from another: the CPU's map must see both (no copy of ours).
+    let mut gpu_ok = false;
+    if bound {
+        gpu_ok = heap_gpu(kgsl, buf.as_fd(), cpu, base, &ranges);
+    }
+    // 4b. The same, the ranges bound in one call of several entries (drm2kgsl's paged arena binds that way), with
+    //     offsets in the buffer that are not 0 and one that is at a place in the VBO that is not 0.
+    for &(at, to, len) in &ranges {
+        let _ = bind(2, at, to, len);
+    }
+    let set: [(u64, u64, u64); 7] = [
+        (0, 32 << 20, 4096),
+        (4096, 33 << 20, 4096),
+        (512 << 10, 34 << 20, 4096),
+        ((1 << 20) - 4096, 35 << 20, 4096),
+        (1 << 20, 36 << 20, 4096),
+        ((1 << 20) + 4096, 37 << 20, 4096),
+        (2 << 20, 38 << 20, 4096),
+    ];
+    let mut entries: Vec<KRange> = set
+        .iter()
+        .map(|&(child_offset, target_offset, length)| KRange {
+            child_offset,
+            target_offset,
+            length,
+            child_id: child,
+            op: 1,
+        })
+        .collect();
+    let mut many = KRanges {
+        ranges: entries.as_mut_ptr() as u64,
+        nents: entries.len() as u32,
+        size: std::mem::size_of::<KRange>() as u32,
+        id: vbo,
+        ..Default::default()
+    };
+    match ioctl(kgsl, K_BIND, &mut many) {
+        Err(e) => println!("  FAIL bind of 7 ranges in one call: {}", why(&e)),
+        Ok(()) => {
+            println!(
+                "  PASS bind of 7 ranges of 4 KiB in one call (buffer+0, 4 KiB, 512 KiB, 1 MiB - 4 KiB, 1 MiB, 1 MiB + 4 KiB, 2 MiB)"
+            );
+            gpu_ok &= heap_gpu(kgsl, buf.as_fd(), cpu, base, &set);
+            for &(at, to, len) in &set {
+                let _ = bind(2, at, to, len);
+            }
+        }
+    }
+    // 4b2. If KGSL maps (length - child_offset) of an import (what 4b shows), asking for (length + child_offset)
+    //      maps the length wanted: each range's length below is its 4 KiB plus its offset.
+    let comp: [(u64, u64, u64); 4] = [
+        (4096, 256 << 20, 8192),
+        (512 << 10, 512 << 20, (512 << 10) + 4096),
+        (2 << 20, 768 << 20, (2 << 20) + 4096),
+        (100 << 20, 1280 << 20, (100 << 20) + 4096),
+    ];
+    let mut ok_comp = true;
+    for &(at, to, len) in &comp {
+        if let Err(e) = bind(1, at, to, len) {
+            println!(
+                "  FAIL bind buffer+{} KiB at VBO+{} MiB, length {} KiB: {}",
+                at >> 10,
+                to >> 20,
+                len >> 10,
+                why(&e)
+            );
+            ok_comp = false;
+        }
+    }
+    if ok_comp {
+        println!(
+            "  PASS bind of 4 ranges, each asked as its 4 KiB plus its offset (buffer+4 KiB, 512 KiB, 2 MiB, 100 MiB)"
+        );
+        let ok = heap_gpu(kgsl, buf.as_fd(), cpu, base, &comp);
+        println!(
+            "  KGSL maps (length - child_offset) of an import: {}",
+            if ok { "yes, asking for (length + offset) maps it" } else { "not that alone (see the lines above)" }
+        );
+    }
+    for &(at, to, len) in &comp {
+        let _ = bind(2, at, to, len);
+    }
+    // 4b3. What that costs: (a) an offset past half the buffer (offset + length + offset beyond its end); (b) ranges
+    //      side by side in the VBO, each asked longer than its place (does a bind cut the one before it?).
+    let high = (200u64 << 20, 1536u64 << 20, (200u64 << 20) + 4096);
+    match bind(1, high.0, high.1, high.2) {
+        Ok(()) => {
+            println!("  PASS bind buffer+200 MiB asked as 200 MiB + 4 KiB (past the buffer's end by its sum)");
+            let _ = bind(2, high.0, high.1, high.2);
+        }
+        Err(e) => println!(
+            "  FAIL bind buffer+200 MiB asked as 200 MiB + 4 KiB (past the buffer's end by its sum): {}",
+            why(&e)
+        ),
+    }
+    let side: [(u64, u64, u64); 3] = [
+        (4096, 2048 << 20, 8192),
+        (64 << 10, (2048 << 20) + 4096, (64 << 10) + 4096),
+        (128 << 10, (2048 << 20) + 8192, (128 << 10) + 4096),
+    ];
+    let mut ok_side = true;
+    for &(at, to, len) in &side {
+        if let Err(e) = bind(1, at, to, len) {
+            println!("  FAIL bind of a side-by-side range (buffer+{} KiB): {}", at >> 10, why(&e));
+            ok_side = false;
+        }
+    }
+    if ok_side {
+        println!("  PASS bind of 3 pages side by side at VBO+2 GiB (buffer+4, 64, 128 KiB), each asked longer than its place");
+        let ok = heap_gpu(kgsl, buf.as_fd(), cpu, base, &side);
+        println!(
+            "  side by side: {}",
+            if ok { "each keeps its page" } else { "a bind cuts the ranges before it (see the lines above)" }
+        );
+    }
+    for &(at, to, len) in side.iter().rev() {
+        let _ = bind(2, at, to, len);
+    }
+    // 4c. The control of 4b: KGSL's own object (GPUOBJ_ALLOC) as the child, at an offset that is not 0.
+    gpu_ok &= heap_own_child(kgsl, vbo, base);
+    // 4d. KGSL's own memory as the guest's RAM.
+    let kgsl_ram = heap_kgsl_ram(kgsl, vbo, base, cpu);
+    println!("  KGSL's own memory as the guest's RAM: {}", if kgsl_ram { "PASS" } else { "FAIL" });
+    // 5. What a bind costs (a guest buffer's map and unmap would pay it each time).
+    let n = 200u32;
+    let t = Instant::now();
+    let mut fails = 0;
+    let mut first_error = None;
+    for i in 0..n {
+        let to = (2u64 << 30) + u64::from(i) * 4096;
+        for op in [1, 2] {
+            if let Err(e) = bind(op, 0, to, 4096) {
+                fails += 1;
+                first_error.get_or_insert(format!("op {op} at pair {i}: {}", why(&e)));
+                break;
+            }
+        }
+    }
+    println!(
+        "  a 4 KiB range bound and unbound {n} times: {} us each pair{}",
+        t.elapsed().as_micros() / u128::from(n),
+        if let Some(e) = &first_error { format!(" ({fails} failed; the first: {e})") } else { String::new() }
+    );
+    for &(at, to, len) in &ranges {
+        let _ = bind(2, at, to, len);
+    }
+    k_release(kgsl, vbo);
+    k_release(kgsl, child);
+    // SAFETY: the map made above.
+    unsafe { libc::munmap(cpu as *mut libc::c_void, HEAP_BUF_BYTES as usize) };
+    if bound && gpu_ok {
+        0
+    } else if kgsl_ram {
+        4
+    } else {
+        1
+    }
+}
+
+/// KGSL's own 4 MiB object bound into the VBO by ranges at offsets 0, 4 KiB and 2 MiB: whether a child offset that is
+/// not 0 works at all on this kernel (it does for drm2kgsl's udmabuf arena on the S24 Ultra), or only for imports.
+fn heap_own_child(kgsl: BorrowedFd<'_>, vbo: u32, base: u64) -> bool {
+    const OWN: u64 = 4 << 20;
+    let mut a = KAlloc { size: OWN, ..Default::default() };
+    if let Err(e) = ioctl(kgsl, K_ALLOC, &mut a) {
+        println!("  FAIL KGSL's own 4 MiB object: {}", why(&e));
+        return false;
+    }
+    // SAFETY: KGSL's object at its id; unmapped below.
+    let cpu = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            OWN as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            kgsl.as_raw_fd(),
+            (i64::from(a.id)) << 12,
+        )
+    };
+    if cpu == libc::MAP_FAILED {
+        println!("  FAIL mmap of KGSL's own object: {}", why(&io::Error::last_os_error()));
+        k_release(kgsl, a.id);
+        return false;
+    }
+    let set: [(u64, u64, u64); 3] =
+        [(0, 128 << 20, 1 << 20), (4096, 144 << 20, 1 << 20), (2 << 20, 160 << 20, 1 << 20)];
+    let mut entries: Vec<KRange> = set
+        .iter()
+        .map(|&(child_offset, target_offset, length)| KRange {
+            child_offset,
+            target_offset,
+            length,
+            child_id: a.id,
+            op: 1,
+        })
+        .collect();
+    let mut many = KRanges {
+        ranges: entries.as_mut_ptr() as u64,
+        nents: entries.len() as u32,
+        size: std::mem::size_of::<KRange>() as u32,
+        id: vbo,
+        ..Default::default()
+    };
+    let ok = match ioctl(kgsl, K_BIND, &mut many) {
+        Err(e) => {
+            println!("  FAIL bind of KGSL's own object by 3 ranges: {}", why(&e));
+            false
+        }
+        Ok(()) => {
+            println!(
+                "  PASS bind of KGSL's own object by 3 ranges (+0 at VBO+128 MiB, +4 KiB at +144, +2 MiB at +160)"
+            );
+            // No dma-buf to sync: KGSL's descriptor stands in (the sync ioctl fails on it and is ignored).
+            let ok = heap_gpu(kgsl, kgsl, cpu as *mut u8, base, &set);
+            for e in entries.iter_mut() {
+                e.op = 2;
+            }
+            many.ranges = entries.as_mut_ptr() as u64;
+            let _ = ioctl(kgsl, K_BIND, &mut many);
+            ok
+        }
+    };
+    // SAFETY: the map made above.
+    unsafe { libc::munmap(cpu, OWN as usize) };
+    k_release(kgsl, a.id);
+    ok
+}
+
+/// MB/s of the CPU writing `bytes` at `at`, twice (the first pass also takes the page faults of a lazy map).
+fn cpu_write_speed(at: *mut u8, bytes: usize) -> (u64, u64) {
+    let pass = || {
+        let t = Instant::now();
+        // SAFETY: the caller's map is at least `bytes` long and writable.
+        unsafe { std::ptr::write_bytes(at, 0x5a, bytes) };
+        (bytes as u64 >> 20) * 1_000_000 / (t.elapsed().as_micros().max(1) as u64)
+    };
+    (pass(), pass())
+}
+
+/// KGSL's own memory as the guest's RAM (its page path binds child offsets right, 4c): one large object, cached and
+/// IO-coherent, its allocation timed, the CPU's write speed through its map (against the heap buffer's), and ranges
+/// across all of it bound into the VBO without the import's length workaround.
+fn heap_kgsl_ram(kgsl: BorrowedFd<'_>, vbo: u32, base: u64, heap_cpu: *mut u8) -> bool {
+    const K_WRITEBACK: u64 = 3 << 26;
+    const RAM: u64 = 1 << 30;
+    for size in [RAM, 2 << 30] {
+        let t = Instant::now();
+        let mut a = KAlloc { size, flags: K_IOCOHERENT | K_WRITEBACK, ..Default::default() };
+        match ioctl(kgsl, K_ALLOC, &mut a) {
+            Ok(()) => {
+                println!(
+                    "  KGSL's own memory, {} MiB in one object (cached, IO-coherent): PASS in {} ms",
+                    size >> 20,
+                    t.elapsed().as_millis()
+                );
+                k_release(kgsl, a.id);
+            }
+            Err(e) => println!(
+                "  KGSL's own memory, {} MiB in one object (cached, IO-coherent): FAIL {}",
+                size >> 20,
+                why(&e)
+            ),
+        }
+    }
+    let mut a = KAlloc { size: RAM, flags: K_IOCOHERENT | K_WRITEBACK, ..Default::default() };
+    if let Err(e) = ioctl(kgsl, K_ALLOC, &mut a) {
+        println!("  FAIL KGSL's own {} MiB object: {}", RAM >> 20, why(&e));
+        return false;
+    }
+    let mut info = KInfo { id: a.id, ..Default::default() };
+    let _ = ioctl(kgsl, K_INFO, &mut info);
+    println!("  KGSL's object: flags 0x{:x} as KGSL keeps them (cache mode {})", info.flags, (info.flags >> 26) & 3);
+    // SAFETY: KGSL's object at its id; unmapped below.
+    let cpu = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            RAM as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            kgsl.as_raw_fd(),
+            (i64::from(a.id)) << 12,
+        )
+    };
+    if cpu == libc::MAP_FAILED {
+        println!("  FAIL mmap of KGSL's {} MiB object: {}", RAM >> 20, why(&io::Error::last_os_error()));
+        k_release(kgsl, a.id);
+        return false;
+    }
+    let cpu = cpu as *mut u8;
+    let n = 256usize << 20;
+    let (k1, k2) = cpu_write_speed(cpu, n);
+    let (h1, h2) = cpu_write_speed(heap_cpu, n);
+    println!("  CPU writes 256 MiB: KGSL's object {k1} then {k2} MB/s; the heap buffer {h1} then {h2} MB/s");
+    let set: [(u64, u64, u64); 3] = [
+        (4096, 3072 << 20, 4096),
+        (600 << 20, (3072 << 20) + (64 << 10), 4096),
+        (1020 << 20, (3072 << 20) + (128 << 10), 4096),
+    ];
+    let mut entries: Vec<KRange> = set
+        .iter()
+        .map(|&(child_offset, target_offset, length)| KRange {
+            child_offset,
+            target_offset,
+            length,
+            child_id: a.id,
+            op: 1,
+        })
+        .collect();
+    let mut many = KRanges {
+        ranges: entries.as_mut_ptr() as u64,
+        nents: entries.len() as u32,
+        size: std::mem::size_of::<KRange>() as u32,
+        id: vbo,
+        ..Default::default()
+    };
+    let ok = match ioctl(kgsl, K_BIND, &mut many) {
+        Err(e) => {
+            println!("  FAIL bind of KGSL's object by 3 ranges: {}", why(&e));
+            false
+        }
+        Ok(()) => {
+            println!(
+                "  PASS bind of KGSL's {} MiB object by 3 pages (+4 KiB, +600 MiB, +1020 MiB), lengths as they are",
+                RAM >> 20
+            );
+            let ok = heap_gpu(kgsl, kgsl, cpu, base, &set);
+            for e in entries.iter_mut() {
+                e.op = 2;
+            }
+            many.ranges = entries.as_mut_ptr() as u64;
+            let _ = ioctl(kgsl, K_BIND, &mut many);
+            ok
+        }
+    };
+    // SAFETY: the map made above.
+    unsafe { libc::munmap(cpu as *mut libc::c_void, RAM as usize) };
+    k_release(kgsl, a.id);
+    ok
+}
+
+/// DMA_BUF_IOCTL_SYNC (linux/dma-buf.h): `_IOW('b', 0, struct dma_buf_sync { u64 flags })`.
+const DMA_BUF_SYNC: u32 = xh_core::ioctl::iow(b'b', 0, 8);
+const DMA_BUF_SYNC_RW: u64 = 3;
+const DMA_BUF_SYNC_END: u64 = 4;
+
+/// Begins (`end` false) or ends the CPU's access to a dma-buf: its cache made coherent with the device's view.
+fn dmabuf_sync(buf: BorrowedFd<'_>, end: bool) {
+    let mut flags: u64 = DMA_BUF_SYNC_RW | if end { DMA_BUF_SYNC_END } else { 0 };
+    // SAFETY: DMA_BUF_IOCTL_SYNC with its structure.
+    let _ = unsafe { xh_core::ioctl::ioctl(buf.as_raw_fd(), DMA_BUF_SYNC, &mut flags) };
+}
+
+/// One command buffer: a CP_MEM_WRITE into the command buffer's own object (the control: did the GPU run it), one into
+/// each bound range, and a CP_MEM_TO_MEM from the second range to the third; each read back through the CPU's map.
+fn heap_gpu(kgsl: BorrowedFd<'_>, buf: BorrowedFd<'_>, cpu: *mut u8, base: u64, ranges: &[(u64, u64, u64)]) -> bool {
+    const SEEDED: u32 = 0x00c0_ffee;
+    let mut a = KAlloc { size: 4096, ..Default::default() };
+    if let Err(e) = ioctl(kgsl, K_ALLOC, &mut a) {
+        println!("  FAIL the command buffer (GPUOBJ_ALLOC): {}", why(&e));
+        return false;
+    }
+    let mut info = KInfo { id: a.id, ..Default::default() };
+    let _ = ioctl(kgsl, K_INFO, &mut info);
+    // SAFETY: KGSL's object of 4 KiB at its id; unmapped below.
+    let ib = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            kgsl.as_raw_fd(),
+            (i64::from(a.id)) << 12,
+        )
+    };
+    if ib == libc::MAP_FAILED {
+        println!("  FAIL mmap of the command buffer: {}", why(&io::Error::last_os_error()));
+        k_release(kgsl, a.id);
+        return false;
+    }
+    let ib = ib as *mut u32;
+    let control = 2048 / 4;
+    let mut words =
+        vec![pkt7(0x3d, 3), (info.gpuaddr + 2048) as u32, ((info.gpuaddr + 2048) >> 32) as u32, 0x600d_cafe];
+    for (i, &(_, to, _)) in ranges.iter().enumerate() {
+        let gpu = base + to + 64;
+        words.extend([pkt7(0x3d, 3), gpu as u32, (gpu >> 32) as u32, 0xa000_0000 | i as u32]);
+    }
+    let (s_at, s_gpu) = (ranges[1].0 + 256, base + ranges[1].1 + 256);
+    let (c_at, c_gpu) = (ranges[2].0 + 512, base + ranges[2].1 + 512);
+    words.extend([pkt7(0x73, 5), 0, c_gpu as u32, (c_gpu >> 32) as u32, s_gpu as u32, (s_gpu >> 32) as u32]);
+    words.push(pkt7(0x10, 0));
+    dmabuf_sync(buf, false);
+    // SAFETY: inside the maps (the command buffer: 4 KiB; the heap buffer: HEAP_BUF_BYTES).
+    unsafe {
+        for (i, &w) in words.iter().enumerate() {
+            ib.add(i).write_volatile(w);
+        }
+        ib.add(control).write_volatile(0);
+        for &(at, _, _) in ranges {
+            (cpu.add(at as usize + 64) as *mut u32).write_volatile(0);
+        }
+        (cpu.add(s_at as usize) as *mut u32).write_volatile(SEEDED);
+        (cpu.add(c_at as usize) as *mut u32).write_volatile(0);
+    }
+    dmabuf_sync(buf, true);
+    let mut ok = false;
+    let mut ctxt = KDrawCtxtCreate { flags: 0x0000_0001 | 0x0000_0002 | 0x0000_0010, drawctxt_id: 0 };
+    match ioctl(kgsl, K_DRAWCTXT_CREATE, &mut ctxt) {
+        Err(e) => println!("  FAIL DRAWCTXT_CREATE: {}", why(&e)),
+        Ok(()) => {
+            let mut cmd =
+                KCmdObj { offset: 0, gpuaddr: info.gpuaddr, size: (words.len() * 4) as u64, flags: 1, id: a.id };
+            let mut g = KGpuCmd {
+                cmdlist: &mut cmd as *mut KCmdObj as u64,
+                cmdsize: std::mem::size_of::<KCmdObj>() as u32,
+                numcmds: 1,
+                context_id: ctxt.drawctxt_id,
+                ..Default::default()
+            };
+            match ioctl(kgsl, K_GPU_COMMAND, &mut g) {
+                Err(e) => println!("  FAIL GPU_COMMAND: {}", why(&e)),
+                Ok(()) => {
+                    let mut w = KWaitTs { context_id: ctxt.drawctxt_id, timestamp: g.timestamp, timeout: 2000 };
+                    match ioctl(kgsl, K_WAIT_TS, &mut w) {
+                        Err(e) => println!("  FAIL WAIT_TS: {}", why(&e)),
+                        Ok(()) => {
+                            dmabuf_sync(buf, false);
+                            let read = |at: u64| {
+                                // SAFETY: inside the heap buffer's map.
+                                unsafe { (cpu.add(at as usize) as *const u32).read_volatile() }
+                            };
+                            let verdict = |got: u32, want: u32| {
+                                if got == want {
+                                    "PASS".to_string()
+                                } else {
+                                    format!("FAIL (0x{got:x})")
+                                }
+                            };
+                            // SAFETY: inside the command buffer's map.
+                            let c = unsafe { ib.add(control).read_volatile() };
+                            println!(
+                                "  control: GPU write into the command buffer's own object: {}",
+                                verdict(c, 0x600d_cafe)
+                            );
+                            ok = c == 0x600d_cafe;
+                            for (i, &(at, to, _)) in ranges.iter().enumerate() {
+                                let want = 0xa000_0000 | i as u32;
+                                let got = read(at + 64);
+                                println!(
+                                    "  GPU write at VBO+{} KiB seen by the CPU at buffer+{} KiB: {}",
+                                    to >> 10,
+                                    at >> 10,
+                                    verdict(got, want)
+                                );
+                                ok &= got == want;
+                            }
+                            let got = read(c_at);
+                            println!(
+                                "  GPU copy of a CPU-written word (buffer+{} KiB -> buffer+{} KiB): {}",
+                                ranges[1].0 >> 10,
+                                ranges[2].0 >> 10,
+                                verdict(got, SEEDED)
+                            );
+                            ok &= got == SEEDED;
+                            dmabuf_sync(buf, true);
+                        }
+                    }
+                }
+            }
+            let mut d = KDrawCtxtDestroy { drawctxt_id: ctxt.drawctxt_id };
+            let _ = ioctl(kgsl, K_DRAWCTXT_DESTROY, &mut d);
+        }
+    }
+    // SAFETY: the map made above.
+    unsafe { libc::munmap(ib as *mut libc::c_void, 4096) };
+    k_release(kgsl, a.id);
+    ok
+}
+
+fn heap() -> bool {
+    println!("heap: the guest's RAM as a /dev/dma_heap/system buffer, ranges of it bound into a VBO (no udmabuf)");
+    match in_child(heap_child, 0) {
+        0 => {
+            println!("heap: PASS: KGSL takes ranges of one heap buffer at GPU addresses of their own, coherently");
+            false
+        }
+        4 => {
+            println!("heap: PASS via KGSL's own memory: its objects, cached and IO-coherent, bind by ranges at any offset; a heap import binds only (length - child_offset) of a range (the lines above), so the guest's RAM must be KGSL's");
+            false
+        }
+        3 => {
+            println!("heap: FAIL: no KGSL device");
+            true
+        }
+        _ => {
+            println!("heap: FAIL (the line above says which piece)");
+            true
+        }
+    }
+}
+
 // ---- the renderer ---------------------------------------------------------------------------------------------------
 /// The newest fence retired, and a wait for it.
 struct Retired {
@@ -1333,9 +1933,14 @@ fn main() {
     if what == "addon" {
         std::process::exit(addon(&args[2..]));
     }
+    if what == "heap" {
+        let bad = heap();
+        println!("{}", if bad { "FAILED at: heap" } else { "ok" });
+        std::process::exit(bad as i32);
+    }
     let all = what == "all";
     if !all && !["nodes", "routes", "probe", "submit", "large"].contains(&what) {
-        eprintln!("usage: gpuctl [nodes|routes|probe|submit|large] [-v]\n       gpuctl amdgpu [NODE] [-v]\n       gpuctl addon FILE [BUILD]");
+        eprintln!("usage: gpuctl [nodes|routes|probe|submit|large] [-v]\n       gpuctl amdgpu [NODE] [-v]\n       gpuctl addon FILE [BUILD]\n       gpuctl heap");
         std::process::exit(2);
     }
     if all || what == "nodes" {

@@ -1223,6 +1223,7 @@ has not run on the phone yet). As root on the S24 Ultra:
 adb push STAGE/bin/gpuctl /data/local/tmp/gpuctl
 adb shell su -c 'chmod 755 /data/local/tmp/gpuctl; /data/local/tmp/gpuctl'        # nodes, routes, probe, submit, large
 adb shell su -c '/data/local/tmp/gpuctl routes'                                   # one step alone: nodes|routes|probe|submit|large
+adb shell su -c '/data/local/tmp/gpuctl heap'                                     # no udmabuf (Galaxy S23): heap and KGSL memory by ranges
 adb shell su -c '/data/local/tmp/gpuctl submit -v'                                # with drm2kgsl's own log lines
 ```
 
@@ -1249,6 +1250,31 @@ runs the amdgpu renderer's self-test instead (not part of the run of all): the s
   fixed the same day, same result.)
   Alone, its last line is `ok` or `FAILED at: routes: ...` (the udmabuf route or the room failed); in a whole run it
   only reports (`routes: FAIL: ...`) and the run goes on.
+- `gpuctl heap` (not part of the run of all; 2026-12-09) checks the zero-copy route for a kernel **without
+  `/dev/udmabuf`** (the Galaxy S23): the guest's RAM as memory KGSL can bind by ranges into a VBO, so each guest
+  buffer is a range of it at the GPU address the guest chose, with no copy and no scan. Two memories, each: allocations
+  of 1 and 2 GiB timed, ranges bound at offsets of their own, a `CP_MEM_WRITE` into each range and a `CP_MEM_TO_MEM`
+  between two, read back through the CPU's map (and a control write into the command buffer's own object). First a
+  **`/dev/dma_heap/system`** buffer imported once (`GPUOBJ_IMPORT`, `IOCOHERENT`, `DMA_BUF_IOCTL_SYNC` around the
+  CPU's access), then KGSL's own **`GPUOBJ_ALLOC`** object (`IOCOHERENT`, `CACHEMODE_WRITEBACK`), with the CPU's write
+  speed through each map; last what a bind and an unbind cost. The last line is `heap: PASS ...` (the heap import
+  works as asked), `heap: PASS via KGSL's own memory ...` (only KGSL's objects do), or `FAILED at: heap`.
+
+  **On the S23 (SM-S911B, Android 17 One UI, 2026-12-09)**, last line `heap: PASS via KGSL's own memory`:
+  - The heap import has a **bug in KGSL's bind of an imported dma-buf**: it maps `length - child_offset` bytes of a
+    range, not `length`, and says nothing (the bind returns 0; the GPU then takes a `write translation fault` there).
+    Offset 0 works; `(4 KiB, 1 MiB)` maps 1020 KiB; `(4 KiB, 4 KiB)`, `(512 KiB, 4 KiB)`, `(100 MiB, 1 MiB)` map
+    nothing. Asking for `length + child_offset` maps the range right (writes and copies at +4 KiB, +512 KiB, +2 MiB,
+    +100 MiB pass; ranges side by side keep their pages), but KGSL also checks `child_offset + length <= size`, so
+    an offset past half of the buffer is refused (`EINVAL` at +200 MiB of 256 MiB): half of every buffer unreachable.
+  - KGSL's **own objects** bind right at any offset (+4 KiB, +2 MiB, +600 MiB and +1020 MiB of a 1 GiB object), are
+    cached for the CPU (44.6 GB/s writing 256 MiB, against 51.1 GB/s through the heap buffer; 6.0 GB/s on the first
+    pass, which takes the map's page faults: prefault it) and coherent with the GPU. 1 GiB in 374 ms, 2 GiB in
+    822 ms in one object. A 4 KiB bind and unbind: 23 us the pair.
+  - So the route for the S23 is **the guest's RAM as KGSL objects** (several of 1-2 GiB, mapped by xnuhost as its
+    RAM and prefaulted), each guest buffer bound by ranges into the VBO as drm2kgsl's paged arena binds a udmabuf.
+    Not built yet: xnuhost's RAM is a memfd today, which the other helpers share by descriptor, and drm2kgsl's
+    `open` needs `/dev/udmabuf` (`gpu3d_kgsl.rs`).
 - `gpuctl probe` opens KGSL through drm2kgsl and prints the capset a guest would get (expect chip `0x43051400`, the
   Adreno 750, and on this phone `GPU addresses 0x4000000000 + 192 GiB`, not 256).
 - `gpuctl submit` does what one guest context does: the context, its response buffer from the pool, `GET_PARAM`
