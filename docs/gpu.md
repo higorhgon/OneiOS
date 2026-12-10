@@ -823,7 +823,7 @@ boot"): KGSL's report names `FAULTING BLOCK: UCHE: BR_SP`, `read translation fau
 the nearest mapping (a pointer a shader computed); the faults ran for about a minute and stopped, there was no reset,
 backboardd never exited, and the Home Screen took touch, at 9-25 frames/s (the per-submit copies and scan above).
 
-**A BO at a taken address, and unbacked BOs without the cut-off (2026-12-09; host-tested, not booted yet).** The S23's
+**A BO at a taken address, and unbacked BOs without the cut-off (2026-12-09; host-tested; booted on the S23, no lost device, the eviction not yet met: [s23.md](s23.md) "The ninth boot").** The S23's
 fifth to eighth boots each had 1-8 small BOs (4-140 KiB, most backboardd's) whose map failed because the address was still taken
 (the copy path: KGSL's `_get_svm_area ... failed error -12`, `Out of memory`; zero-copy: `File exists`); the BO was unbacked, its context's submits refused
 and its async error raised, Metal said `DeviceLost`, backboardd ended itself (`SIGTERM ... sent by backboardd`) and
