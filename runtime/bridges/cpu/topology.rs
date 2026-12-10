@@ -436,14 +436,17 @@ impl CpuPlan {
         let (e_mask, p_mask) = (mask(&e_list), mask(&p_list));
         let (ne, np) = (e_list.len(), p_list.len());
         // How many E vCPUs: all the host's when every core gets a vCPU; otherwise one in four, at least one (the boot
-        // CPU of an iPhone is an E core and XNU's AMP scheduler wants both kinds), none when the host has no little
-        // cores or there is one vCPU.
+        // CPU of an iPhone is an E core and XNU's AMP scheduler wants both kinds), and at least the vCPUs the P cores
+        // cannot hold one to one; none when the host has no little cores or there is one vCPU. Why the last part
+        // (2026-12-10, Galaxy S23, 3 E + 5 P): 7 vCPUs gave 1 E + 6 P, six P vCPUs shared the five P cores (mask
+        // 0xf8) while two E cores sat unused; interrupts took 0.3-4.3 ms to reach a vCPU (12-22 us at 8 vCPUs one to
+        // one) and the phone was very slow. Now 2 E + 5 P, one core each.
         let n_e = if ne == 0 || nvcpu == 1 {
             0
         } else if nvcpu >= ne + np {
             ne
         } else {
-            (nvcpu / 4).max(1).min(ne)
+            (nvcpu / 4).max(1).max(nvcpu.saturating_sub(np)).min(ne)
         };
         let n_p = nvcpu - n_e;
         let one_to_one = pin && n_e <= ne && n_p <= np;

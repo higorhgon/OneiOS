@@ -1175,6 +1175,14 @@ store of a word in the shared trap page and, when the other side sleeps, a futex
 
 **What changed.**
 
+- **The default vCPU count and the E/P split (2026-12-10).** Without `cpus=`, xnuhost makes one vCPU per CPU in
+  `/sys/devices/system/cpu/present` (`config.rs` `host_cores`; `available_parallelism` only when that file cannot be
+  read), up to 8. Before, it was `available_parallelism`, which leaves out a core core_ctl has paused at that moment:
+  on the Galaxy S23 the prime core was paused when three sessions started, they got 7 vCPUs, and the phone was very
+  slow ([s23.md](s23.md) "Boots 11-13"). With fewer vCPUs than cores, `CpuPlan::make_with` gives at least as many
+  E vCPUs as the P cores cannot hold one to one (7 on 3 E + 5 P: 2 E + 5 P, not 1 E + 6 P with six P vCPUs on five
+  cores). On the S24 Ultra (2 E + 6 P) the plan is unchanged when all 8 cores are active at the start; a session that
+  started with one paused now gets 8 vCPUs there too (host-tested, not booted on an S24 Ultra).
 - **`cpu-pin` (default 1).** With the CPU plan (the bridges on: the phone), each vCPU thread is on one host CPU of its
   plan's mask (the rank-th of its kind: on the S24 Ultra vCPU *i* on CPU *i*), and the iOS thread it runs and the task's
   service thread, when that vCPU gives it an order, go on the same CPU. A hand-off is then a switch on one core. Across

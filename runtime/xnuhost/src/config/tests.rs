@@ -3775,3 +3775,16 @@ fn s25_ultra_perf_defaults_are_scoped_and_reversible() {
     }
     fs::remove_dir_all(dir).ok();
 }
+
+/// The default vCPU count reads the present cores, not the affinity: on the Galaxy S23 a core paused by core_ctl at
+/// start gave 7 vCPUs (2026-12-10, boots 11-13).
+#[test]
+fn host_cores_counts_present_cpus() {
+    assert_eq!(host_cores(Some("0-7\n")), 8);
+    assert_eq!(host_cores(Some("0-3,6-7")), 6);
+    assert_eq!(host_cores(Some("0")), 1);
+    let fallback = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    assert_eq!(host_cores(None), fallback);
+    assert_eq!(host_cores(Some("")), fallback);
+    assert_eq!(host_cores(Some("x-y")), fallback);
+}

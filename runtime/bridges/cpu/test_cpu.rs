@@ -281,3 +281,40 @@ fn cpu() {
     assert!(plan.n_e == 0 && plan.affinity(0) == 0xf);
     assert!(Topology::read("/nonexistent").is_none());
 }
+
+/// A /sys/devices/system/cpu shaped like the Galaxy S23's SM8550: cpu0-2 A510, cpu3-6 A715/A710, cpu7 X3.
+fn make_sm8550(dir: &TempDir, root: &str) {
+    for i in 0..8 {
+        let (capacity, max, policy, midr) = match i {
+            0..=2 => (266, 2016000, 0, 0x410fd461),
+            7 => (1024, 3360000, 7, 0x410fd4e1),
+            _ => (811, 2803200, 3, 0x410fd4d1),
+        };
+        let put = |rel: &str, text: String| dir.put(&format!("{root}/devices/system/cpu/cpu{i}/{rel}"), text);
+        put("cpu_capacity", format!("{capacity}\n"));
+        put("cpufreq/cpuinfo_max_freq", format!("{max}\n"));
+        put("cpufreq/cpuinfo_min_freq", "307200\n".into());
+        put("cpufreq/related_cpus", format!("{policy} {i}\n"));
+        put("regs/identification/midr_el1", format!("0x{midr:016x}\n"));
+    }
+}
+
+/// Fewer vCPUs than cores on a 3 E + 5 P host (2026-12-10, Galaxy S23 boots 11-13): every vCPU keeps a core of its
+/// own; before, 7 vCPUs were 1 E + 6 P and six P vCPUs shared the five P cores.
+#[test]
+fn cpu_fewer_vcpus_keep_one_core_each() {
+    let tmp = TempDir::new("cpu-sm8550");
+    make_sm8550(&tmp, "sys");
+    let t = Topology::read(&tmp.at("sys")).unwrap();
+    assert!(t.ncpu() == 8 && t.n_e == 3 && t.n_p == 5);
+    let plan = CpuPlan::make_ordered(&t, 7, true, true).unwrap();
+    assert!(plan.n_e == 2 && plan.n_p == 5, "7 vCPUs should be 2 E + 5 P, got {} E + {} P", plan.n_e, plan.n_p);
+    for i in 0..7 {
+        assert!(plan.affinity(i).count_ones() == 1, "vCPU {i} should have one core, mask {:#x}", plan.affinity(i));
+    }
+    assert!(plan.affinity(2) == 0x80, "the first P vCPU on the X3, got {:#x}", plan.affinity(2));
+    let plan = CpuPlan::make_ordered(&t, 8, true, true).unwrap();
+    assert!(plan.n_e == 3 && plan.n_p == 5);
+    let plan = CpuPlan::make(&t, 4, false).unwrap();
+    assert!(plan.n_e == 1 && plan.n_p == 3);
+}

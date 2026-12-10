@@ -26,6 +26,30 @@ use onebridges::hw::{self as bhw, Backend, Bridge, HostDevice, HwSettings};
 
 /// XH_MAX_CPUS: the vCPUs of a guest at most (the phone has 8 cores).
 pub const MAX_CPUS: usize = 8;
+
+/// The host's cores for the default vCPU count: the CPUs in `present` (a cpulist such as "0-7"), else
+/// `available_parallelism`. Not `available_parallelism` first: it is `sched_getaffinity`, which leaves out a core
+/// that is inactive at that moment. On the Galaxy S23 (2026-12-10) Qualcomm core_ctl had paused one P core when
+/// xnuhost started in three sessions running: 7 vCPUs instead of 8, six of them sharing the five P cores, and the
+/// phone very slow (`onebridges::cpu`'s plan, docs/s23.md "Boots 11-13").
+pub(crate) fn host_cores(present: Option<&str>) -> usize {
+    let mut n = 0usize;
+    for part in present.unwrap_or("").split(|c: char| c == ',' || c.is_whitespace()).filter(|p| !p.is_empty()) {
+        let mut ends = part.splitn(2, '-').map(|v| v.parse::<usize>().ok());
+        match (ends.next().flatten(), ends.next()) {
+            (Some(_), None) => n += 1,
+            (Some(a), Some(Some(b))) if b >= a && b - a < 64 => n += b - a + 1,
+            _ => {
+                n = 0;
+                break;
+            }
+        }
+    }
+    if n == 0 {
+        n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    }
+    n
+}
 /// XH_MAX_DISKS.
 pub const MAX_DISKS: usize = 6;
 
@@ -1299,7 +1323,7 @@ impl Config {
     /// xh_config_defaults.
     pub fn new() -> Self {
         // One vCPU per core of the host, up to the 8 the phone has (the bridges give them its cluster types).
-        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let cores = host_cores(fs::read_to_string("/sys/devices/system/cpu/present").ok().as_deref());
         Config {
             given: BTreeSet::new(),
             unsupported_mode: None,
