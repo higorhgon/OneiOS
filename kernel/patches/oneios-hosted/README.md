@@ -2792,7 +2792,8 @@ available and every report said `skipped reusable 0`. The `galaxy-s23` row sets 
 and keeps 640 for a kernel without the boot-arg; every other device is unchanged. The report line gives the floor in
 force (`the floor F MiB`).
 `0126` carries the new tunable line in its context. Built (`oneios-tool build kernel --profile 24B156 --out s23`,
-`kernel.kc` `3f9d253e`); not booted yet.
+`kernel.kc` `3f9d253e`). Booted on the S23 (boot 17, 2816 MiB guest): `the floor 592 MiB`, the skip ran in every
+report; that session stayed above 709 MiB available, so the stop at the floor is not seen yet.
 
 ## 0117: `oneios-malloc-reclaim=NAME[,NAME...]` — opt-in libmalloc deferred reclaim (2026-12-02)
 
