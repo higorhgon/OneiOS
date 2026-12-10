@@ -164,11 +164,9 @@ fn host_device() {
     assert!(std::ptr::eq(host_find("GALAXY-S23").unwrap(), &t[10]) && host_find("pixel").is_none());
     // Galaxy S23: oneios-fault-around=8 (2026-12-09, after the ninth boot's 237,630 table fills / 30 s).
     assert!(t[10].config.iter().any(|c| c.starts_with("boot-args-add=") && c.contains("oneios-fault-around=8")));
-    // Galaxy S23: oneios-madv-skip-floor-mb=640 (2026-12-10: above the guest's 560 MiB jetsam reaper band).
-    assert!(t[10]
-        .config
-        .iter()
-        .any(|c| c.starts_with("boot-args-add=") && c.contains("oneios-madv-skip-floor-mb=640")));
+    // Galaxy S23: the madvise floor 32 MiB above the guest's jetsam reaper band (2026-12-10), 640 for an older kernel.
+    assert!(t[10].config.iter().any(|c| c.starts_with("boot-args-add=")
+        && c.contains("oneios-madv-skip-floor-mb=640 oneios-madv-skip-floor-reaper-mb=32")));
     assert_eq!(
         host_names(),
         "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, xiaomi-mi-a3, galaxy-flip6, galaxy-s23"

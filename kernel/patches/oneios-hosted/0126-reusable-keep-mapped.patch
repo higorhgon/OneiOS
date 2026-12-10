@@ -51,10 +51,10 @@ diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
  TUNABLE(uint32_t, hosted_madv_reusable_skip, "oneios-madv-reusable-skip", 1);
  TUNABLE(uint32_t, hosted_madv_skip_floor_mb, "oneios-madv-skip-floor-mb", 1024);
 +extern uint32_t hosted_reusable_keep;
+ TUNABLE(uint32_t, hosted_madv_skip_floor_reaper_mb, "oneios-madv-skip-floor-reaper-mb", 0);
  static uint64_t hosted_madv_skipped_reusable, hosted_madv_skipped_free, hosted_madv_below_floor;
  
- static bool
-@@ -15161,7 +15162,8 @@
+@@ -15179,7 +15180,8 @@
  		return kr;
  	}
  #if XNU_HOSTED
@@ -67,7 +67,7 @@ diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
 diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
 --- a/osfmk/arm64/hosted/hosted_user.c
 +++ b/osfmk/arm64/hosted/hosted_user.c
-@@ -1417,6 +1417,19 @@
+@@ -1420,6 +1420,19 @@
  			madv_last[1] = madv_cur[1];
  		}
  		{

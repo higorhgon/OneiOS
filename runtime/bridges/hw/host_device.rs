@@ -574,7 +574,13 @@ static TABLE: [HostDevice; 11] = [
     // jetsam bands are critical 140, idle 280, soft 420, reaper 560 MiB; with 256 the skip kept freed malloc pages
     // dirty down into those bands (available median 376 MiB): jetsam killed 407 idle and 4 foreground processes
     // (boot 14: 223 and 0), and VM_pageout_scan with the compressor took 7-13 s per 30 s. Above the reaper band the
-    // skip stops before the pressure; boot 11 ran at 616-893 MiB, so it still runs in ordinary use. Rollback: oneios-madv-skip-floor-mb=1024.
+    // skip stops before the pressure; boot 11 ran at 616-893 MiB, so it still runs in ordinary use.
+    // oneios-madv-skip-floor-reaper-mb=32 (2026-12-10): a fixed 640 is above the reaper band of a 2816 MiB guest
+    // (560) but far above a 2560 MiB guest's (509): boot 16, a 2560 MiB guest, skipped only in its first 7 minutes;
+    // from +420 s to the end it ran at 531-625 MiB available and every report said "skipped reusable 0".
+    // The floor is the guest's own reaper band plus 32 MiB (541 MiB at 2560, 592 at 2816); a kernel without the
+    // boot-arg keeps 640.
+    // Rollback: oneios-madv-skip-floor-reaper-mb=0 (the fixed 640), or oneios-madv-skip-floor-mb=1024 with it.
     HostDevice {
         name: "galaxy-s23",
         label: "Galaxy S23 (SM-S911, SM8550)",
@@ -594,7 +600,7 @@ static TABLE: [HostDevice; 11] = [
             "sensors-hz=20",
             "thermal-cap-uclamp-max=448",
             "thermal-cap-dwell-ms=120000",
-            "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8 oneios-madv-skip-floor-mb=640",
+            "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8 oneios-madv-skip-floor-mb=640 oneios-madv-skip-floor-reaper-mb=32",
         ],
         // ONEIOS_KGSL_SVM_FAULT_CUTOFF=0: the S23 has no /dev/udmabuf, so the KGSL SVM renderer runs, and its GPU page
         // faults cut backboardd off the GPU every 45-60 s (a Lock Screen respawn loop, issue 186); KGSL does not halt

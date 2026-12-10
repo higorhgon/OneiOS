@@ -2766,7 +2766,7 @@ synchronous `order: unmap`.
 Leaving pages dirty/non-reusable is spec-compliant for both `MADV_FREE_REUSABLE` and `MADV_FREE` with zero data-loss
 risk (pageout compresses dirty pages normally if RAM ever tightens). `oneios-perf` reports skipped counts in
 `oneios-perf:   0116: madvise skipped reusable R free F, not skipped under the RAM floor B (oneios-madv-reusable-skip=V,
-oneios-madv-skip-floor-mb=M)`.
+the floor F MiB: oneios-madv-skip-floor-mb=M, -reaper-mb=N)`.
 
 **Phone-booted (Galaxy S24 Ultra `s24u-batch3b-120hz`, 2026-12-02):** `madvise` mean latency dropped from 334 us to
 12-24 us (`79,455-107,816` reusable calls skipped per 30 s), `backboardd` `fills`/`own unmaps` dropped from
@@ -2781,7 +2781,18 @@ reusable 0` in 58 of 63 reports, while backboardd made about 35,000 `madvise` ca
 fills and own unmaps. The `galaxy-s23` row sets 640 (256 until 2026-12-10: under the guest's jetsam bands, idle 280,
 soft 420, reaper 560 MiB, the skip kept freed pages dirty while jetsam killed processes; docs/s23.md "The fifteenth
 boot"); every other device keeps 1024. The report line now also counts
-the requests the floor stopped. Host-tested (`kernel/tests/host.sh`); kernel not built or booted with it yet.
+the requests the floor stopped. Booted on the S23 (boots 11-16, docs/s23.md).
+
+**The floor from the jetsam reaper band (2026-12-10).** `oneios-madv-skip-floor-reaper-mb=N` (default 0, off) sets the
+floor N MiB above memorystatus's reaper band (`memstat_reaper_threshold`, the `reaper` of the `oneios-mem: jetsam:`
+line) in place of `oneios-madv-skip-floor-mb`; with no reaper band the fixed floor stands. The band follows the
+guest's RAM (2560 MiB: 509 MiB, 2816 MiB: 560 MiB), a fixed floor does not: the S23's sixteenth boot, a 2560 MiB guest
+with the fixed 640, skipped only in the first 7 minutes; from +420 s to the end (15 minutes) it ran at 531-625 MiB
+available and every report said `skipped reusable 0`. The `galaxy-s23` row sets 32 (541 MiB at 2560, 592 at 2816)
+and keeps 640 for a kernel without the boot-arg; every other device is unchanged. The report line gives the floor in
+force (`the floor F MiB`).
+`0126` carries the new tunable line in its context. Built (`oneios-tool build kernel --profile 24B156 --out s23`,
+`kernel.kc` `3f9d253e`); not booted yet.
 
 ## 0117: `oneios-malloc-reclaim=NAME[,NAME...]` — opt-in libmalloc deferred reclaim (2026-12-02)
 

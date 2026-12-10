@@ -644,8 +644,9 @@
 # memorystatus available) and the task's phys_footprint (< 50% of its jetsam limit) both have generous headroom, for
 # ranges <= 4 MiB. Eliminates the madvise -> refmod task_unmap -> immediate fast-fill + user-TLB-lock storm in
 # backboardd and SpringBoard. Boot-arg oneios-madv-reusable-skip=0 restores stock behavior;
-# oneios-madv-skip-floor-mb=N (2026-12-09, default 1024) sets the RAM floor (the Galaxy S23 row: 640, above its
-# jetsam reaper band). README.md, "0116".
+# oneios-madv-skip-floor-mb=N (2026-12-09, default 1024) sets the RAM floor; oneios-madv-skip-floor-reaper-mb=N
+# (2026-12-10, default 0 = off) puts it N MiB above memorystatus's reaper band instead, which follows the guest's
+# RAM (the Galaxy S23 row: 32, and 640 for a kernel without it). README.md, "0116".
 0116-madvise-reusable-skip.patch
 # 0117 (2026-12-02): opt-in libmalloc deferred reclamation (oneios-malloc-reclaim=NAME[,NAME...]) for named
 # processes (ported from DriftCore647/OneiOS-S25-Ultra@2c07baaf). Injects MallocNanoZone=1,

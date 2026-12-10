@@ -17,7 +17,7 @@
 diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
 --- a/osfmk/vm/vm_map.c
 +++ b/osfmk/vm/vm_map.c
-@@ -14634,6 +14634,55 @@ vm_behavior_set_zero_wired_pages_preflight(
+@@ -14634,6 +14634,73 @@ vm_behavior_set_zero_wired_pages_preflight(
  	return KERN_SUCCESS;
  }
  
@@ -28,7 +28,25 @@ diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
 + */
 +TUNABLE(uint32_t, hosted_madv_reusable_skip, "oneios-madv-reusable-skip", 1);
 +TUNABLE(uint32_t, hosted_madv_skip_floor_mb, "oneios-madv-skip-floor-mb", 1024);
++TUNABLE(uint32_t, hosted_madv_skip_floor_reaper_mb, "oneios-madv-skip-floor-reaper-mb", 0);
 +static uint64_t hosted_madv_skipped_reusable, hosted_madv_skipped_free, hosted_madv_below_floor;
++
++/*
++ * The floor in pages. oneios-madv-skip-floor-reaper-mb=N (0 = off, the default) puts it N MiB above memorystatus's
++ * reaper band, which follows the guest's RAM (2560 MiB: 509 MiB, 2816 MiB: 560 MiB), in place of the fixed
++ * oneios-madv-skip-floor-mb; with no reaper band (0) the fixed floor stands.
++ */
++uint64_t hosted_madv_skip_floor_pages(void);
++uint64_t
++hosted_madv_skip_floor_pages(void)
++{
++	extern uint32_t memstat_reaper_threshold;
++
++	if (hosted_madv_skip_floor_reaper_mb != 0 && memstat_reaper_threshold != 0) {
++		return (uint64_t)memstat_reaper_threshold + (((uint64_t)hosted_madv_skip_floor_reaper_mb << 20) >> PAGE_SHIFT);
++	}
++	return ((uint64_t)hosted_madv_skip_floor_mb << 20) >> PAGE_SHIFT;
++}
 +
 +static bool
 +hosted_madv_should_skip(vm_map_t map, vm_map_size_t bytes, bool reusable)
@@ -44,7 +62,7 @@ diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
 +	if (bytes == 0 || bytes > (4ULL << 20)) {
 +		return false;
 +	}
-+	if (memorystatus_available_pages < (((uint64_t)hosted_madv_skip_floor_mb << 20) >> PAGE_SHIFT)) {
++	if (memorystatus_available_pages < hosted_madv_skip_floor_pages()) {
 +		os_atomic_inc(&hosted_madv_below_floor, relaxed);
 +		return false;
 +	}
@@ -73,7 +91,7 @@ diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
  /*
   *	vm_map_behavior_set:
   *
-@@ -14736,6 +14785,13 @@ vm_map_behavior_set(
+@@ -14736,6 +14803,13 @@ vm_map_behavior_set(
  		break;
  
  	case VM_BEHAVIOR_FREE:
@@ -87,7 +105,7 @@ diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
  		kr = vm_map_msync(map, start, end - start, VM_SYNC_KILLPAGES | VM_SYNC_CONTIGUOUS);
  		break;
  
-@@ -15107,6 +15163,15 @@ vm_map_reusable_pages(
+@@ -15107,6 +15181,15 @@ vm_map_reusable_pages(
  		vmlp_api_end(VM_MAP_REUSABLE_PAGES, kr);
  		return kr;
  	}
@@ -106,7 +124,7 @@ diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
 diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
 --- a/osfmk/arm64/hosted/hosted_user.c
 +++ b/osfmk/arm64/hosted/hosted_user.c
-@@ -1404,6 +1404,22 @@ hosted_perf_report_thread(__unused void *arg, __unused wait_result_t result)
+@@ -1404,6 +1404,25 @@ hosted_perf_report_thread(__unused void *arg, __unused wait_result_t result)
  			fast_last[0] = fast[0];
  			fast_last[1] = fast[1];
  		}
@@ -114,14 +132,17 @@ diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
 +			/* 0116 (vm_map.c): advisory MADV_FREE_REUSABLE / MADV_FREE skips */
 +			extern uint32_t hosted_madv_reusable_skip;
 +			extern uint32_t hosted_madv_skip_floor_mb;
++			extern uint32_t hosted_madv_skip_floor_reaper_mb;
++			extern uint64_t hosted_madv_skip_floor_pages(void);
 +			extern void hosted_madv_skip_stats(uint64_t out[3]);
 +			static uint64_t madv_last[3];
 +			uint64_t madv_cur[3];
 +			hosted_madv_skip_stats(madv_cur);
 +			printf("oneios-perf:   0116: madvise skipped reusable %llu free %llu, not skipped under the RAM floor %llu "
-+			    "(oneios-madv-reusable-skip=%u, oneios-madv-skip-floor-mb=%u)\n",
++			    "(oneios-madv-reusable-skip=%u, the floor %llu MiB: oneios-madv-skip-floor-mb=%u, -reaper-mb=%u)\n",
 +			    madv_cur[0] - madv_last[0], madv_cur[1] - madv_last[1], madv_cur[2] - madv_last[2],
-+			    hosted_madv_reusable_skip, hosted_madv_skip_floor_mb);
++			    hosted_madv_reusable_skip, (unsigned long long)((hosted_madv_skip_floor_pages() << PAGE_SHIFT) >> 20),
++			    hosted_madv_skip_floor_mb, hosted_madv_skip_floor_reaper_mb);
 +			madv_last[2] = madv_cur[2];
 +			madv_last[0] = madv_cur[0];
 +			madv_last[1] = madv_cur[1];
