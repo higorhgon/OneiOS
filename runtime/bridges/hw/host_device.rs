@@ -565,6 +565,9 @@ static TABLE: [HostDevice; 11] = [
     // pen (the S23 has no S Pen), a backlight cap, the corner radius, encoder=auto's codec path, the Bluetooth
     // HAL and the touch/thermal node names. Flagship Snapdragon Galaxy S-series defaults: session-mode=takeover
     // (takeover: true), ONEIOS_CPU_FAST_FIRST=1 (X3 prime first), and ONEIOS_CPU_PIN_CORE_CTL=1 (Qualcomm core_ctl).
+    // oneios-fault-around=8 (hosted 0046+0050, as on the S25 Ultra): the ninth boot (docs/s23.md) had 237,630 table
+    // fills and 138,125 vm_faults per 30 s in use, with vCPUs 74% in the guest kernel; mapping the valid neighbours
+    // of a fill once per window cuts the traps. Rollback: boot-args-add without it (oneios-fault-around=0).
     HostDevice {
         name: "galaxy-s23",
         label: "Galaxy S23 (SM-S911, SM8550)",
@@ -584,7 +587,7 @@ static TABLE: [HostDevice; 11] = [
             "sensors-hz=20",
             "thermal-cap-uclamp-max=448",
             "thermal-cap-dwell-ms=120000",
-            "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1",
+            "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8",
         ],
         // ONEIOS_KGSL_SVM_FAULT_CUTOFF=0: the S23 has no /dev/udmabuf, so the KGSL SVM renderer runs, and its GPU page
         // faults cut backboardd off the GPU every 45-60 s (a Lock Screen respawn loop, issue 186); KGSL does not halt
