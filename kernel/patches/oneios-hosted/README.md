@@ -2765,13 +2765,21 @@ synchronous `order: unmap`.
 
 Leaving pages dirty/non-reusable is spec-compliant for both `MADV_FREE_REUSABLE` and `MADV_FREE` with zero data-loss
 risk (pageout compresses dirty pages normally if RAM ever tightens). `oneios-perf` reports skipped counts in
-`oneios-perf:   0116: madvise skipped reusable R free F (oneios-madv-reusable-skip=V)`.
+`oneios-perf:   0116: madvise skipped reusable R free F, not skipped under the RAM floor B (oneios-madv-reusable-skip=V,
+oneios-madv-skip-floor-mb=M)`.
 
 **Phone-booted (Galaxy S24 Ultra `s24u-batch3b-120hz`, 2026-12-02):** `madvise` mean latency dropped from 334 us to
 12-24 us (`79,455-107,816` reusable calls skipped per 30 s), `backboardd` `fills`/`own unmaps` dropped from
 84,843/89,359 to 1,404/2,198 (-98%), `user TLB word` wait dropped from 18.94 s to 0.12-0.59 s (-97%), boot dropped to
 59.4 s, idle SoC dropped to 45.5 C, and Home Screen 120 Hz swipes jumped from 37.5 fps to **55.5-63.0 fps** (`interval
 p50 = 10.5-12.6 ms`).
+
+**The RAM floor as a boot-arg (2026-12-09).** `oneios-madv-skip-floor-mb=N` (default 1024, the old fixed floor) sets
+the `memorystatus_available_pages` floor under which the skip stops. The Galaxy S23's tenth boot (2560 MiB guest,
+[docs/s23.md](../../../docs/s23.md)) ran at 440-900 MiB available after the first minutes: `0116: madvise skipped
+reusable 0` in 58 of 63 reports, while backboardd made about 35,000 `madvise` calls per 30 s at 187 us and 80,000
+fills and own unmaps. The `galaxy-s23` row sets 256; every other device keeps 1024. The report line now also counts
+the requests the floor stopped. Host-tested (`kernel/tests/host.sh`); kernel not built or booted with it yet.
 
 ## 0117: `oneios-malloc-reclaim=NAME[,NAME...]` — opt-in libmalloc deferred reclaim (2026-12-02)
 

@@ -12,11 +12,12 @@
 # and preserves zero data-loss safety (pageout compresses dirty pages normally if RAM ever tightens). Skipping only
 # ranges <= 4 MiB while memorystatus_available_pages >= 1024 MiB and the map's phys_footprint stays below half its
 # jetsam limit keeps large reclaims and tight-limit daemons unchanged. Boot-arg oneios-madv-reusable-skip=0 restores
-# stock behavior.
+# stock behavior. oneios-madv-skip-floor-mb=N (2026-12-09, default 1024) sets the RAM floor: a 2560 MiB guest (the
+# Galaxy S23's) runs at 440-900 MiB available, under 1024, so the skip never ran there after the first minutes.
 diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
 --- a/osfmk/vm/vm_map.c
 +++ b/osfmk/vm/vm_map.c
-@@ -14634,6 +14634,52 @@ vm_behavior_set_zero_wired_pages_preflight(
+@@ -14634,6 +14634,55 @@ vm_behavior_set_zero_wired_pages_preflight(
  	return KERN_SUCCESS;
  }
  
@@ -26,7 +27,8 @@ diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
 + * ample headroom (oneios-madv-reusable-skip=0 restores stock refmod unmap behavior).
 + */
 +TUNABLE(uint32_t, hosted_madv_reusable_skip, "oneios-madv-reusable-skip", 1);
-+static uint64_t hosted_madv_skipped_reusable, hosted_madv_skipped_free;
++TUNABLE(uint32_t, hosted_madv_skip_floor_mb, "oneios-madv-skip-floor-mb", 1024);
++static uint64_t hosted_madv_skipped_reusable, hosted_madv_skipped_free, hosted_madv_below_floor;
 +
 +static bool
 +hosted_madv_should_skip(vm_map_t map, vm_map_size_t bytes, bool reusable)
@@ -42,7 +44,8 @@ diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
 +	if (bytes == 0 || bytes > (4ULL << 20)) {
 +		return false;
 +	}
-+	if (memorystatus_available_pages < ((1024ULL << 20) >> PAGE_SHIFT)) {
++	if (memorystatus_available_pages < (((uint64_t)hosted_madv_skip_floor_mb << 20) >> PAGE_SHIFT)) {
++		os_atomic_inc(&hosted_madv_below_floor, relaxed);
 +		return false;
 +	}
 +	ledger_amount_t limit = 0, bal = 0;
@@ -57,19 +60,20 @@ diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
 +	return true;
 +}
 +
-+void hosted_madv_skip_stats(uint64_t out[2]);
++void hosted_madv_skip_stats(uint64_t out[3]);
 +void
-+hosted_madv_skip_stats(uint64_t out[2])
++hosted_madv_skip_stats(uint64_t out[3])
 +{
 +	out[0] = os_atomic_load(&hosted_madv_skipped_reusable, relaxed);
 +	out[1] = os_atomic_load(&hosted_madv_skipped_free, relaxed);
++	out[2] = os_atomic_load(&hosted_madv_below_floor, relaxed);
 +}
 +#endif /* XNU_HOSTED */
 +
  /*
   *	vm_map_behavior_set:
   *
-@@ -14736,6 +14782,13 @@ vm_map_behavior_set(
+@@ -14736,6 +14785,13 @@ vm_map_behavior_set(
  		break;
  
  	case VM_BEHAVIOR_FREE:
@@ -83,7 +87,7 @@ diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
  		kr = vm_map_msync(map, start, end - start, VM_SYNC_KILLPAGES | VM_SYNC_CONTIGUOUS);
  		break;
  
-@@ -15107,6 +15160,15 @@ vm_map_reusable_pages(
+@@ -15107,6 +15163,15 @@ vm_map_reusable_pages(
  		vmlp_api_end(VM_MAP_REUSABLE_PAGES, kr);
  		return kr;
  	}
@@ -102,19 +106,23 @@ diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
 diff --git a/osfmk/arm64/hosted/hosted_user.c b/osfmk/arm64/hosted/hosted_user.c
 --- a/osfmk/arm64/hosted/hosted_user.c
 +++ b/osfmk/arm64/hosted/hosted_user.c
-@@ -1404,6 +1404,18 @@ hosted_perf_report_thread(__unused void *arg, __unused wait_result_t result)
+@@ -1404,6 +1404,22 @@ hosted_perf_report_thread(__unused void *arg, __unused wait_result_t result)
  			fast_last[0] = fast[0];
  			fast_last[1] = fast[1];
  		}
 +		{
 +			/* 0116 (vm_map.c): advisory MADV_FREE_REUSABLE / MADV_FREE skips */
 +			extern uint32_t hosted_madv_reusable_skip;
-+			extern void hosted_madv_skip_stats(uint64_t out[2]);
-+			static uint64_t madv_last[2];
-+			uint64_t madv_cur[2];
++			extern uint32_t hosted_madv_skip_floor_mb;
++			extern void hosted_madv_skip_stats(uint64_t out[3]);
++			static uint64_t madv_last[3];
++			uint64_t madv_cur[3];
 +			hosted_madv_skip_stats(madv_cur);
-+			printf("oneios-perf:   0116: madvise skipped reusable %llu free %llu (oneios-madv-reusable-skip=%u)\n",
-+			    madv_cur[0] - madv_last[0], madv_cur[1] - madv_last[1], hosted_madv_reusable_skip);
++			printf("oneios-perf:   0116: madvise skipped reusable %llu free %llu, not skipped under the RAM floor %llu "
++			    "(oneios-madv-reusable-skip=%u, oneios-madv-skip-floor-mb=%u)\n",
++			    madv_cur[0] - madv_last[0], madv_cur[1] - madv_last[1], madv_cur[2] - madv_last[2],
++			    hosted_madv_reusable_skip, hosted_madv_skip_floor_mb);
++			madv_last[2] = madv_cur[2];
 +			madv_last[0] = madv_cur[0];
 +			madv_last[1] = madv_cur[1];
 +		}

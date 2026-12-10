@@ -51,7 +51,7 @@ diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
   */
  TUNABLE(uint32_t, hosted_madv_reusable_skip, "oneios-madv-reusable-skip", 1);
 +extern uint32_t hosted_reusable_keep;
- static uint64_t hosted_madv_skipped_reusable, hosted_madv_skipped_free;
+ static uint64_t hosted_madv_skipped_reusable, hosted_madv_skipped_free, hosted_madv_below_floor;
  
  static bool
 @@ -15161,7 +15162,8 @@
