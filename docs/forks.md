@@ -1,4 +1,4 @@
-# Devices and forks (2026-12-08)
+# Devices and forks (2026-12-09)
 
 One project, many phones. This file maps every known OneiOS device fork: what runs where,
 what already flowed back into `main`, and what is still fork-only. Status as of 2026-12-07;
@@ -7,6 +7,30 @@ fork contents move fast and this file will go stale — the dates say when it wa
 Our own target stays the rooted Galaxy S24 Ultra (the owner's SM-S928B, SM8650; every SM-S928 model, the Canadian
 SM-S928W too, takes the same path: `docs/hardware.md` 7h, "The S24 Ultra's models"); everything below is
 judged by what it teaches `main` or what runs on more phones without breaking the S24 Ultra.
+
+## asoft-hosted, potential fixes to port later (2026-12-09, read only, nothing ported)
+
+[alpersamur3/asoft-hosted](https://github.com/alpersamur3/asoft-hosted) (MIT; the iOS 27 engine of
+[asoft-ios-android](https://github.com/alpersamur3/asoft-ios-android) 0.1.9) is a fork of this tree at `c2d281a`
+(2026-11-13) with hand ports up to `6d824401`, still on the C runtime. Read at its `main` of 2026-12-09. No new
+performance lead: its madvise skip (its 0077) is our `0116`, its dyld `__DATA_CONST` (0078) our `0082`, its 13 Turnip
+patches are OneiOS commits, and its 0.1.9 map-limit change is for the mode without root (we raise
+`vm.max_map_count`, `runtime/xnuhost/src/mem.rs`). Its kernel patches to look at later:
+
+- **0080, a task process gone (likely in our tree too).** When Linux kills a task's process (the low-memory killer,
+  a signal from outside), the trap path sends SIGKILL with interrupts masked; `psignal` allocates and the guest
+  panicked with `Calling {k,z}alloc from interrupt disabled context isn't allowed` (their Galaxy S25, 2026-12-07).
+  Their fix turns interrupts on before `psignal` and signals once per task (every thread of the dying task comes
+  through). Ours, `hosted_user_process_gone` in `0002-return-to-user-copyio.patch`, calls `psignal` before
+  `ml_set_interrupts_enabled(TRUE)`, the same order. Most likely on an 8 GB phone (the S23).
+- **0091, tasks that keep x18 (not checked in our tree).** Setting the x18 flag (bit 48) in TPIDR_EL0, which holds
+  the hosted kernel's current thread, made every later `current_thread()` fault: one vCPU stuck for good at the
+  first exec of such a task (their run M4, 2026-12-09). Their fix keeps the flag in `arm_machine_flags`
+  (`ARM_MACHINE_THREAD_PRESERVE_X18_SAVE`) and leaves TPIDR_EL0 alone (`osfmk/arm64/machine_routines.c`,
+  `pcb.c`). Not seen in the S23's logs; check whether our `machine_routines.c` path still writes the bit.
+- Features, not speed: 0084 (Messages' migration mark, so an incoming SMS shows its banner), 0089 (LaunchServices'
+  database kept only with the same app file nodes; a stale one greys out every app in Settings > Cellular), 0071
+  (IOBSD published after IOResources' first matching), 0073 (a raw encrypted open retried once on `EINVAL`).
 
 ## S25 Ultra / S26 Ultra fork review (2026-12-08, `port/s25u-s26u-fork-review`)
 
