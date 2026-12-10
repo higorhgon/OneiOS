@@ -335,7 +335,11 @@ fn timeline_log() -> String {
 #[test]
 fn timeline_milestones_and_gestures() {
     let f = Fixture::new("timeline");
-    let path = f.log("t.log", &timeline_log());
+    // The backlog line stays out of timeline_log(): the other reports count that log's lines.
+    let backlog =
+        "[   239.000] xnuhost I input: OneiOS touchscreen: the guest posted no event buffers for 1024 events: \
+                   the backlog is full\n[   240.000] xnuhost I stopping:";
+    let path = f.log("t.log", &timeline_log().replacen("[   240.000] xnuhost I stopping:", backlog, 1));
     let out = f.run(&["timeline", &path]);
     let lines: Vec<&str> = out.lines().collect();
     let row = |what: &str| {
@@ -367,6 +371,7 @@ fn timeline_milestones_and_gestures() {
     assert!(!out.contains("busy 1: defaults"));
     assert!(row("CRASH").ends_with("CRASH: crashd[12] exception type=0x1 code=0x1 subcode=0x0"));
     assert!(row("died:").contains("Process[12] crashed: crashd."));
+    assert!(row("OneiOS touchscreen").ends_with("the backlog is full"));
     assert!(row("END: stopping").ends_with("END: stopping: signal 15 (reason 0, code 0)"));
     assert!(row("END: exit").ends_with("END: exit 0"));
     assert!(out.contains("(1 `xnuhost E` line(s) in this boot)"));

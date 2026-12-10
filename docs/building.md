@@ -1805,7 +1805,7 @@ tools/oneios-tool/README.md "log"):
 oneios-tool log summary xnuhost.log                 # the last boot (--all: every boot)
 oneios-tool log summary xnuhost.log --since +120    # the rows from 120 s after the boot's start (--since 4900: log second)
 oneios-tool log summary xnuhost.log --last 60       # the rows of the boot's last 60 s
-oneios-tool log timeline xnuhost.log                # the same stages among every milestone, in the log's order
+oneios-tool log timeline xnuhost.log                # ordered milestones, including a full host-to-guest input queue
 oneios-tool log perf xnuhost.log                    # the perf tables; host vCPUs with host_wait% (schedstat, 2026-11-23)
 oneios-tool log cpu xnuhost.log                     # iOS's CPU by process, the host's vCPUs by QoS and each policy's clocks
 ```

@@ -265,3 +265,67 @@ fn drain_batches_full_report_before_single_interrupt() {
     assert_eq!(backlog(&dev), 0);
     assert_eq!(dev.mmio_read(0x60, 4) & 1, 1);
 }
+
+#[test]
+fn overflowing_touch_queue_repairs_slots_before_implicit_motion() {
+    testing::install();
+    let ram = GuestRam::new(1 << 20);
+    let dev = create(0, 43).unwrap();
+    set_abs(&dev, u32::from(ABS_MT_SLOT), 0, 9, 0);
+    let mut driver = Driver::up(dev.clone() as Arc<dyn MmioDevice>, 0, 2, 16, ram.pa(0x10000)).unwrap();
+    // Only the first two events reach the driver: even the partially delivered slot needs a release.
+    for i in 0..2 {
+        driver.send(0, &[(ram.pa(0x50000 + i * 8), 8, true)], i == 1);
+    }
+    event(&dev, EV_ABS, ABS_MT_SLOT, 2);
+    event(&dev, EV_ABS, ABS_MT_TRACKING_ID, 42);
+    event(&dev, EV_ABS, ABS_MT_POSITION_X, 100);
+    event(&dev, EV_SYN, SYN_REPORT, 0);
+    event(&dev, EV_ABS, ABS_MT_TRACKING_ID, -1);
+    event(&dev, EV_ABS, ABS_MT_SLOT, 1);
+    event(&dev, EV_ABS, ABS_MT_TRACKING_ID, 81);
+    event(&dev, EV_SYN, SYN_REPORT, 0);
+    // Alternating frame shapes keep the guest behind for several overruns, with no repeated slot selector.
+    for x in 0..BACKLOG as i32 {
+        if x == 40 || x == 80 {
+            event(&dev, EV_KEY, KEY_POWER, i32::from(x == 40));
+            event(&dev, EV_SYN, SYN_REPORT, 0);
+        }
+        event(&dev, EV_ABS, ABS_MT_POSITION_X, x);
+        if x % 2 == 0 {
+            event(&dev, EV_ABS, ABS_MT_POSITION_Y, 500 + x);
+        }
+        event(&dev, EV_SYN, SYN_REPORT, 0);
+    }
+    event(&dev, EV_KEY, KEY_VOLUMEUP, 1);
+    event(&dev, EV_SYN, SYN_REPORT, 0);
+    event(&dev, EV_KEY, KEY_VOLUMEUP, 0);
+    event(&dev, EV_ABS, ABS_MT_TRACKING_ID, -1);
+    event(&dev, EV_SYN, SYN_REPORT, 0);
+    assert!(dev.lock().st.borrow().lost > 0);
+    let mut slot = 0;
+    let mut ids = [-1; crate::input::SLOTS];
+    let mut last_x = [0; crate::input::SLOTS];
+    let mut keys = Vec::new();
+    let mut power = Vec::new();
+    let mut saw_second_contact = false;
+    for (kind, code, value) in drain_events(&mut driver, &ram, 8) {
+        match (kind, code) {
+            (EV_ABS, ABS_MT_SLOT) => slot = value as usize,
+            (EV_ABS, ABS_MT_TRACKING_ID) => ids[slot] = value,
+            (EV_ABS, ABS_MT_POSITION_X) => last_x[slot] = value,
+            (EV_KEY, KEY_VOLUMEUP) => keys.push(value),
+            (EV_KEY, KEY_POWER) => power.push(value),
+            (EV_SYN, SYN_REPORT) if ids[1] == 81 => {
+                assert_eq!(ids[2], -1);
+                saw_second_contact = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_second_contact);
+    assert!(ids.iter().all(|&id| id == -1));
+    assert_eq!(last_x[1], BACKLOG as i32 - 1);
+    assert_eq!(keys, [1, 0]);
+    assert_eq!(power, [1, 0]);
+}

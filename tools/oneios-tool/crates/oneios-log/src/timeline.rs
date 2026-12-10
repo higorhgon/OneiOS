@@ -170,7 +170,8 @@ pub fn report(log: &Log) -> String {
                             );
                         }
                     } else if t.starts_with("input: ")
-                        && (t.contains(" the oldest are dropped") || t.contains("events dropped by the kernel"))
+                        && (t.contains("the guest posted no event buffers for ")
+                            || t.contains("events dropped by the kernel"))
                     {
                         row(r, short(t, 140));
                     } else if let Some(touch) = t.strip_prefix("input: touch: ") {

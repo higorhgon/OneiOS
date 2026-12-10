@@ -13,6 +13,7 @@ use crate::input::ev::{
     EV_KEY, EV_MSC, EV_SYN, KEY_POWER, KEY_VOLUMEDOWN, KEY_VOLUMEUP, MSC_TIMESTAMP, SYN_REPORT,
 };
 use crate::input::{clip, EventSink};
+mod recovery;
 
 const CFG_ID_NAME: u8 = 1;
 const CFG_ID_SERIAL: u8 = 2;
@@ -64,6 +65,7 @@ struct State {
     subsel: u8,
     abs: [Abs; ABS_COUNT],
     backlog: Box<[Event; BACKLOG]>, // events the guest had no buffer for
+    delivered_touch: Option<recovery::TouchState>,
     head: usize,
     count: usize,
     partial: bool, // the oldest queued report has already started reaching the guest (or lost its prefix)
@@ -230,7 +232,11 @@ impl Input {
         while s.count > 0 {
             let Some((head, _)) = dev.pop(0, &mut iov) else { break };
             if iov[0].writable() && iov[0].len() >= 8 {
-                iov[0].write_at(0, &s.queued(0).bytes());
+                let ev = s.queued(0);
+                iov[0].write_at(0, &ev.bytes());
+                if let Some(touch) = &mut s.delivered_touch {
+                    touch.apply(ev);
+                }
                 s.consume_event();
                 dev.push_quiet(0, head, 8);
             } else {
@@ -296,6 +302,7 @@ pub fn create(base: u64, spi: u32) -> Option<InputDev> {
         subsel: 0,
         abs: [Abs::default(); ABS_COUNT],
         backlog: Box::new([Event::default(); BACKLOG]),
+        delivered_touch: None,
         head: 0,
         count: 0,
         partial: false,
@@ -339,6 +346,9 @@ pub fn set_abs(dev: &Virtio<Input>, axis: u32, min: i32, max: i32, res: i32) {
     }
     let g = dev.lock();
     let mut s = g.st.borrow_mut();
+    if axis == u32::from(ABS_MT_SLOT) {
+        s.delivered_touch.get_or_insert_with(Default::default);
+    }
     s.abs[axis as usize] = Abs { min, max, fuzz: 0, flat: 0, res, present: true };
 }
 
@@ -347,15 +357,14 @@ pub fn event(dev: &Virtio<Input>, kind: u16, code: u16, value: i32) {
     let g = dev.lock();
     let mut s = g.st.borrow_mut();
     if s.count == BACKLOG {
-        // oldest lost
-        s.consume_event();
-        s.lost += 1;
+        if s.delivered_touch.is_some() {
+            s.compact_touch_prefix();
+        } else {
+            s.consume_event();
+            s.lost += 1;
+        }
         if !s.losing {
-            logi!(
-                "input: {}: the guest posted no event buffers for {} events: the oldest are dropped until it does",
-                s.name,
-                BACKLOG
-            );
+            logi!("input: {}: the guest posted no event buffers for {} events: the backlog is full", s.name, BACKLOG);
         }
         s.losing = true;
     }

@@ -2137,6 +2137,11 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
     events (`BTN_TOUCH`, side keys), contact down/lift lifecycles, partially drained reports, S Pen / motion-sensor
     reports, and the first motion report after touch-down (`first_motion_end`, so edge-swipe start is never lost) stay
     strict FIFO.
+  - When the touchscreen's 1024-event queue fills, xnuhost uses the events actually delivered to the guest,
+    including any partial report, to reconstruct the slot and key state at the end of the oldest queued reports.
+    It replaces that prefix with the state transitions and keeps the newer reports in order. This can discard
+    intermediate motion during an overrun. It restores the selected slot so later coordinates or lifts that
+    omit a slot selector still apply to the correct finger. See the S23 boot 21 measurements in `docs/s23.md`.
   - **Batched virtio-input report interrupts & input reader priority** (`runtime/core/src/virtio.rs`,
     `src/virtio_input.rs`, `src/input.rs`; host-tested in `drain_batches_full_report_before_single_interrupt`, not yet
     booted): `drain()` writes every event of a report (through `SYN_REPORT`) into the used ring with `push_quiet()` and
@@ -2683,7 +2688,7 @@ before this change.
 | virtio queues (stuck or full) | none | - | **missing** | `virtio: 60 s: gpu#0 q0 +N q1 +N, input#0 q0 +N, blk#3 q0 +N (in flight N)` (60 s, when moved: chains returned in the span); `virtio NAME: queue Q: N chain(s) in flight and none returned in 60 s (...)`, `virtio NAME: queue Q: N chain(s) posted by the guest and not taken in 60 s`, `virtio NAME: queue Q returns chains again (after N s)` (once per episode); `virtio NAME: the guest's driver is up (features 0x.., N queue(s) ready)`, `... set FAILED`, `... reset by the guest's driver (it was up)` (per event) |
 | input: the host's evdev | `input: /dev/input/eventN "NAME" ...` (once), `input: touch: N frames ...; merged M ... the guest's next frame N ms after the touch-down` (per gesture), `input: NAME: events dropped by the kernel` | per gesture | present, **wrong with direct frames** (below) | fixed (+ `merged`) |
 | input: the side keys | none | - | **missing** | `input: power key down: to the guest (N event(s) waiting for its buffers)` (each press and release, no autorepeat) |
-| input: the virtio-input backlog | none: the oldest event was dropped without a word | - | **missing** | `input: NAME: the guest posted no event buffers for 1024 events: the oldest are dropped until it does`, `input: NAME: the guest takes events again (N lost since the boot)` (once per episode) |
+| input: the virtio-input backlog | none: the oldest event was dropped without a word | - | **missing** | `input: NAME: the guest posted no event buffers for 1024 events: the backlog is full`, `input: NAME: the guest takes events again (N lost since the boot)` (once per episode) |
 | input: the guest's HID to backboardd | guest `oneios-hid: touch screen: N virtio-input events, N frames, ... N HID reports`, `... queued for the service's client(s), N dropped`, `oneios-hid: buttons: N user client(s) ... (pid 53, backboardd)` | periodic, per event | present | present |
 | Wi-Fi | `wifi: ...` (each step), guest `ONEIOS WIFI: 60 s: ...` | per event; 60 s | present | present |
 | audio | `audio: on: helper ...`, the helper's `oneios-audio: speaker open/running/closed ...` | per event | present | present |

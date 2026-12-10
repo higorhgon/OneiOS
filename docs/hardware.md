@@ -4428,7 +4428,9 @@ Details, the layout header's evidence and the log lines: `kernel/patches/oneios-
    touch-down, key/contact lifecycles, partial reports, and S Pen events strict FIFO (`docs/booter.md` 2.8). The switch's Volume Up +
    Volume Down watcher reads the same key devices beside it. Each touch frame also carries its scan time (`EV_MSC` /
    `MSC_TIMESTAMP`, in counter ticks), and after `SYN_DROPPED` the device's state is read again so that no lift is
-   lost (`docs/booter.md` 2.8).
+   lost (`docs/booter.md` 2.8). If the host-to-guest touchscreen queue itself fills, xnuhost reconstructs
+   the contact and key state before forwarding the remaining queued reports, including the slot selected for
+   the next event. On the S23 the previous runtime lost 482 individual events in boot 21.
 2. In the kernel, UniXNU-droidvm's `DroidVMVirtioInput.c` (staged with `OneiOSSideKeys.inc`) reads the queue: the
    finger set goes to the digitizer, a side key's state to the buttons.
 3. Two HID devices of UniXNU's `NativeHidInput`, subclasses of the collection's original `IOHIDDevice`

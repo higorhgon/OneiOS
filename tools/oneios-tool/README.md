@@ -2255,7 +2255,8 @@ the parts' counts and first problems, `--all`, `--since` both ways, `--last`, a 
 
 `log timeline` has the same new milestones since 2026-11-22: the RAM held, the guest's first frame, the first virtio
 driver up, `return:` lines, tasks that died on their own, virtio queues that held chains or set FAILED, and input that
-was dropped.
+was dropped. The timeline recognizes both touchscreen backlog messages, including older runtimes that dropped
+individual events when the queue filled.
 
 `oneios-tool log pen LOG [--json | --csv]` (spen, 2026-11-22; `crates/oneios-log/src/reports.rs` `pen`): the S Pen's
 path through one session log (`docs/hardware.md` 7f). Four tables: the stages in order, each with its count, its first
