@@ -958,6 +958,7 @@ fn run(config: &'static Config) -> i32 {
         }
         step(Step::PerfReport);
         perf::tick(); // "perf:" lines every perf-log seconds
+        bridges::pin_retry_tick(monotonic_ms()); // a one-core pin the kernel refused at the start, every 2 s
         step(Step::DiskReport);
         blk::tick(); // "disk NAME: 30 s:" lines (blk.rs)
         {

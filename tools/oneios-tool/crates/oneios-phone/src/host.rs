@@ -323,7 +323,7 @@ pub const TABLE: &[HostDevice] = &[
             "sensors-hz=20",
             "thermal-cap-uclamp-max=448",
             "thermal-cap-dwell-ms=120000",
-            "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8 oneios-madv-skip-floor-mb=256",
+            "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-screenrec=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-prox=1 oneios-baro=1 oneios-fault-around=8 oneios-madv-skip-floor-mb=640",
         ],
         env: &[
             "ONEIOS_CPU_FAST_FIRST=1",
@@ -567,7 +567,7 @@ mod tests {
             )
         );
         assert!(line(&f).contains(
-            "oneios-prox=1 oneios-baro=1 oneios-fault-around=8 oneios-madv-skip-floor-mb=256, ONEIOS_CPU_FAST_FIRST=1"
+            "oneios-prox=1 oneios-baro=1 oneios-fault-around=8 oneios-madv-skip-floor-mb=640, ONEIOS_CPU_FAST_FIRST=1"
         ));
         let f = parse("ro.product.model=SC-51G\nro.product.device=m1q\nro.board.platform=canoe\nro.soc.model=SM8850\n");
         assert!(line(&f).contains("width=1179, height=2556, scale=3, hz=120, artwork-subtype=2556, corner-radius=39"));

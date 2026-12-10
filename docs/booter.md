@@ -1183,6 +1183,14 @@ store of a word in the shared trap page and, when the other side sleeps, a futex
   E vCPUs as the P cores cannot hold one to one (7 on 3 E + 5 P: 2 E + 5 P, not 1 E + 6 P with six P vCPUs on five
   cores). On the S24 Ultra (2 E + 6 P) the plan is unchanged when all 8 cores are active at the start; a session that
   started with one paused now gets 8 vCPUs there too (host-tested, not booted on an S24 Ultra).
+- **A refused one-core pin is tried again (2026-12-10).** Linux refuses `sched_setaffinity` to a core Qualcomm
+  core_ctl has paused (`EINVAL`); the vCPU thread then takes its kind's cores (`affinity_or_wide`). Before, it kept
+  them for the whole session, while the iOS threads it ran were pinned to that core once it woke, so every hand-off
+  crossed cores (Galaxy S23 boot 15: `vCPU 3 on host CPUs 0x80: Invalid argument; on its kind's cores 0xf8 instead`).
+  Now the session's main loop tries the pin again every 2 s (`bridges::pin_retry_tick`, one atomic load when no pin
+  was refused) and logs `cpu: vCPU N on host CPU mask M now` when it holds; the placement epoch then moves so the
+  iOS threads are placed again. The place hook returns the mask a thread really got, and `task.rs` caches that one,
+  not the wanted pin, so a refused pin is tried again at the next epoch instead of being taken as done.
 - **`cpu-pin` (default 1).** With the CPU plan (the bridges on: the phone), each vCPU thread is on one host CPU of its
   plan's mask (the rank-th of its kind: on the S24 Ultra vCPU *i* on CPU *i*), and the iOS thread it runs and the task's
   service thread, when that vCPU gives it an order, go on the same CPU. A hand-off is then a switch on one core. Across

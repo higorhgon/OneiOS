@@ -3,8 +3,8 @@
 //! thermal steps, the network (the phone's Wi-Fi, a tap, the stand-in radio), sound, the camera, the video encoder.
 //! Each one whose Linux side is missing says so and is left out; nothing else changes.
 
-use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -87,21 +87,49 @@ fn affinity_or_wide(
     }
 }
 
-fn place(tid: i32, vcpu: usize) {
-    let Some(p) = PLACEMENT.get().filter(|p| vcpu < p.plan.nvcpu()) else { return };
+/// vCPUs whose own thread got its kind's cores because the kernel refused the one-core pin (a bit a vCPU), with
+/// the session's milliseconds at the last try: `pin_retry_tick` tries the pin again.
+static PIN_REFUSED: AtomicU64 = AtomicU64::new(0);
+static PIN_RETRY_AT_MS: AtomicU64 = AtomicU64::new(0);
+/// How often a refused pin is tried again.
+const PIN_RETRY_MS: u64 = 2000;
+
+fn place(tid: i32, vcpu: usize) -> u64 {
+    let Some(p) = PLACEMENT.get().filter(|p| vcpu < p.plan.nvcpu()) else { return 0 };
     let mask = place_mask(p, vcpu);
     let wide = p.plan.v[vcpu].affinity();
-    if let Err((e, widened)) = affinity_or_wide(|m| bcpu::set_affinity(tid, m), mask, wide) {
-        if tid == 0 {
-            loge!(
-                "cpu: vCPU {} on host CPUs {:#x}: {}{}",
-                vcpu,
-                mask,
-                xh_core::sys::error_text(&e),
-                if widened { format!("; on its kind's cores {wide:#x} instead") } else { String::new() }
-            );
+    let own = tid == 0 || tid == vcpu_tid(vcpu);
+    let got = match affinity_or_wide(|m| bcpu::set_affinity(tid, m), mask, wide) {
+        Ok(()) => {
+            if own && vcpu < 64 {
+                PIN_REFUSED.fetch_and(!(1 << vcpu), AcqRel);
+            }
+            mask
         }
-    }
+        Err((e, widened)) => {
+            if own && widened && vcpu < 64 {
+                PIN_REFUSED.fetch_or(1 << vcpu, AcqRel);
+            }
+            if tid == 0 {
+                loge!(
+                    "cpu: vCPU {} on host CPUs {:#x}: {}{}",
+                    vcpu,
+                    mask,
+                    xh_core::sys::error_text(&e),
+                    if widened {
+                        format!("; on its kind's cores {wide:#x} instead, the pin tried again every {PIN_RETRY_MS} ms")
+                    } else {
+                        String::new()
+                    }
+                );
+            }
+            if widened {
+                wide
+            } else {
+                0
+            }
+        }
+    };
     // A vCPU thread starting while a thermal-cap-uclamp-max ceiling already stands inherits the ceiling at once.
     if tid == 0 {
         let hi = cpu::THERMAL_UCLAMP_MAX.load(Acquire);
@@ -109,6 +137,41 @@ fn place(tid: i32, vcpu: usize) {
             let (flags, lo, max) = vcpu_ceiling_setattr(hi, 0);
             let _ = task::sched_setattr_uclamp(0, flags, lo, max);
         }
+    }
+    got
+}
+
+/// From the session's main loop: a vCPU whose one-core pin the kernel refused (Qualcomm core_ctl had paused that core:
+/// the Galaxy S23's X3, 2026-12-10 boot 15, `vCPU 3 on host CPUs 0x80: Invalid argument`) gets it as soon as the
+/// core takes threads again. Before, it kept its kind's five cores for the whole session while the iOS threads it ran
+/// were pinned to the X3 once it woke: every hand-off between them crossed cores. On success the placement epoch moves,
+/// so those iOS threads are placed again at their next run. Nothing (one atomic load) while no pin was refused.
+pub fn pin_retry_tick(now_ms: u64) {
+    let refused = PIN_REFUSED.load(Acquire);
+    if refused == 0 {
+        return;
+    }
+    if now_ms < PIN_RETRY_AT_MS.load(Relaxed) {
+        return;
+    }
+    PIN_RETRY_AT_MS.store(now_ms + PIN_RETRY_MS, Relaxed);
+    let Some(p) = PLACEMENT.get() else { return };
+    let mut pinned = 0u32;
+    for vcpu in (0..p.plan.nvcpu().min(64)).filter(|&i| refused >> i & 1 != 0) {
+        let tid = vcpu_tid(vcpu);
+        let mask = place_mask(p, vcpu);
+        if tid <= 0 || mask.count_ones() != 1 {
+            PIN_REFUSED.fetch_and(!(1 << vcpu), AcqRel); // no longer a one-core pin (a thermal step widened it)
+            continue;
+        }
+        if bcpu::set_affinity(tid, mask).is_ok() {
+            PIN_REFUSED.fetch_and(!(1 << vcpu), AcqRel);
+            pinned += 1;
+            logi!("cpu: vCPU {} on host CPU mask {:#x} now (the pin refused at the start held this time)", vcpu, mask);
+        }
+    }
+    if pinned > 0 {
+        task::PLACE_EPOCH.fetch_add(1, AcqRel);
     }
 }
 
@@ -247,7 +310,7 @@ fn thermal_step(state: &thermal::State) {
     for i in 0..p.plan.nvcpu() {
         let tid = vcpu_tid(i);
         if tid > 0 {
-            place(tid, i);
+            let _ = place(tid, i);
         }
     }
     let last = p.plan.v.last().map_or(0, |v| v.affinity());
@@ -1410,11 +1473,13 @@ pub fn request_shutdown() -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        affinity_or_wide, clamp_for_own_uclamp, motion_interval_ns, resolve_oslog_path_from, vcpu_ceiling_setattr,
-        SCHED_FLAG_UCLAMP_BOTH, SCHED_FLAG_UCLAMP_MAX,
+        affinity_or_wide, clamp_for_own_uclamp, motion_interval_ns, pin_retry_tick, resolve_oslog_path_from,
+        vcpu_ceiling_setattr, PIN_REFUSED, PIN_RETRY_AT_MS, PIN_RETRY_MS, SCHED_FLAG_UCLAMP_BOTH,
+        SCHED_FLAG_UCLAMP_MAX,
     };
     use crate::cpu;
     use std::path::PathBuf;
+    use std::sync::atomic::Ordering::Relaxed;
 
     #[test]
     fn a_refused_one_core_pin_falls_back_to_the_kinds_cores() {
@@ -1463,6 +1528,25 @@ mod tests {
         // The wider mask refused too: reported as not widened.
         let r = affinity_or_wide(|_| Err(std::io::Error::from_raw_os_error(libc::EINVAL)), 0x80, 0xf8);
         assert!(matches!(r, Err((_, false))));
+    }
+
+    #[test]
+    fn a_refused_pin_is_tried_again_every_two_seconds() {
+        // Nothing refused: the tick costs one load and moves no clock.
+        PIN_REFUSED.store(0, Relaxed);
+        PIN_RETRY_AT_MS.store(0, Relaxed);
+        pin_retry_tick(5_000);
+        assert_eq!(PIN_RETRY_AT_MS.load(Relaxed), 0);
+        // A refused pin (vCPU 3): a try now, none before PIN_RETRY_MS has passed, then the next.
+        PIN_REFUSED.store(1 << 3, Relaxed);
+        pin_retry_tick(10_000);
+        assert_eq!(PIN_RETRY_AT_MS.load(Relaxed), 10_000 + PIN_RETRY_MS);
+        pin_retry_tick(11_000);
+        assert_eq!(PIN_RETRY_AT_MS.load(Relaxed), 10_000 + PIN_RETRY_MS);
+        pin_retry_tick(12_000);
+        assert_eq!(PIN_RETRY_AT_MS.load(Relaxed), 12_000 + PIN_RETRY_MS);
+        PIN_REFUSED.store(0, Relaxed);
+        PIN_RETRY_AT_MS.store(0, Relaxed);
     }
 
     #[test]

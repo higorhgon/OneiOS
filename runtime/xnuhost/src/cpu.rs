@@ -353,8 +353,10 @@ impl Upcalls {
 
 // ---- hooks main sets before the vCPUs start ----------------------------------------------------------------------
 /// Puts a Linux thread (0 = the caller) on the host CPUs of a vCPU. Called by each vCPU thread for itself and for
-/// the iOS thread a vCPU runs, when that vCPU changes.
-pub type PlaceFn = fn(tid: i32, vcpu: usize);
+/// the iOS thread a vCPU runs, when that vCPU changes. Returns the mask the thread got (the pin, or its kind's cores
+/// when the kernel refused the pin), 0 when nothing was set: the caller caches that, so a refused pin is tried again
+/// at the next placement epoch.
+pub type PlaceFn = fn(tid: i32, vcpu: usize) -> u64;
 /// Returns the host CPU affinity bitmask currently assigned to `vcpu` (0 when unknown / no plan). Used by `task.rs`
 /// to skip redundant `sched_setaffinity` syscalls when an iOS thread moves between vCPUs sharing the same cluster mask
 /// and to detect multi-core masks for bounded adaptive hand-off spinning.
@@ -1723,7 +1725,7 @@ mod machine {
         }
         v.timer.store(id, Release);
         if let Some(place) = place_hook() {
-            place(0, index);
+            let _ = place(0, index);
         }
         set_mask(VCPU_MASK.load(Relaxed));
         let (mut entry, mut a0, mut a1, a2) =

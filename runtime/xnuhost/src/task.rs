@@ -1782,9 +1782,10 @@ mod machine {
             if needs_place(placed.vcpu, placed.epoch, v.index(), epoch) {
                 let want_mask = cpu::place_mask_for(v.index());
                 if needs_affinity_syscall(placed.mask, want_mask) {
-                    place(t.pid(), v.index());
-                    if want_mask != 0 {
-                        placed.mask = want_mask;
+                    // The mask it got (a refused pin: its kind's cores), so the next epoch tries the pin again.
+                    let got = place(t.pid(), v.index());
+                    if want_mask != 0 && got != 0 {
+                        placed.mask = got;
                     }
                 }
                 placed.vcpu = (v.index() + 1) as u8;
@@ -2447,9 +2448,10 @@ mod machine {
                 if tid != 0 {
                     let was = th.placed.load(Relaxed) as usize;
                     if needs_affinity_syscall(th.affinity.load(Relaxed), want_mask) {
-                        place(tid as i32, index);
-                        if want_mask != 0 {
-                            th.affinity.store(want_mask, Relaxed);
+                        // The mask it got (a refused pin: its kind's cores), so the next epoch tries the pin again.
+                        let got = place(tid as i32, index);
+                        if want_mask != 0 && got != 0 {
+                            th.affinity.store(got, Relaxed);
                         }
                         if was != 0
                             && was <= cpu::ncpu()

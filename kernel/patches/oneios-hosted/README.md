@@ -2778,7 +2778,9 @@ p50 = 10.5-12.6 ms`).
 the `memorystatus_available_pages` floor under which the skip stops. The Galaxy S23's tenth boot (2560 MiB guest,
 [docs/s23.md](../../../docs/s23.md)) ran at 440-900 MiB available after the first minutes: `0116: madvise skipped
 reusable 0` in 58 of 63 reports, while backboardd made about 35,000 `madvise` calls per 30 s at 187 us and 80,000
-fills and own unmaps. The `galaxy-s23` row sets 256; every other device keeps 1024. The report line now also counts
+fills and own unmaps. The `galaxy-s23` row sets 640 (256 until 2026-12-10: under the guest's jetsam bands, idle 280,
+soft 420, reaper 560 MiB, the skip kept freed pages dirty while jetsam killed processes; docs/s23.md "The fifteenth
+boot"); every other device keeps 1024. The report line now also counts
 the requests the floor stopped. Host-tested (`kernel/tests/host.sh`); kernel not built or booted with it yet.
 
 ## 0117: `oneios-malloc-reclaim=NAME[,NAME...]` — opt-in libmalloc deferred reclaim (2026-12-02)
