@@ -46,10 +46,10 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
 diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
 --- a/osfmk/vm/vm_map.c
 +++ b/osfmk/vm/vm_map.c
-@@ -14641,6 +14641,7 @@
-  * ample headroom (oneios-madv-reusable-skip=0 restores stock refmod unmap behavior).
+@@ -14642,6 +14642,7 @@
   */
  TUNABLE(uint32_t, hosted_madv_reusable_skip, "oneios-madv-reusable-skip", 1);
+ TUNABLE(uint32_t, hosted_madv_skip_floor_mb, "oneios-madv-skip-floor-mb", 1024);
 +extern uint32_t hosted_reusable_keep;
  static uint64_t hosted_madv_skipped_reusable, hosted_madv_skipped_free, hosted_madv_below_floor;
  
