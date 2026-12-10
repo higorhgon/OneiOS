@@ -1,6 +1,7 @@
 # OneiOS
 
-Run **iOS 27** side by side with One UI on a rooted **Samsung Galaxy S24 Ultra** (`SM-S928B`), with on-device booting & working builds on the **Galaxy S25 Ultra** and **Galaxy S26 (Snapdragon)** plus merged profiles for the **S25, S25+, S26 Ultra, S23, and Galaxy A56** (iOS 16.5). Nothing is flashed: the iOS image lives in a folder, One UI's Linux kernel keeps running, and you switch into iOS and back to One UI the way [OneOS](https://github.com/fahadalijaved/OneOS) switches Android systems.
+Run **iOS 27** alongside One UI on a rooted **Samsung Galaxy S24 Ultra** (`SM-S928B`), OneiOS's primary test device. Other phones have different levels of support; check the [device list](#devices) for your exact model and iOS version. Nothing is flashed: the iOS image lives in a folder and Android's Linux kernel keeps running.
+The Galaxy A55 port is experimental; see the [A55 boot notes](docs/a55.md).
 
 [![Latest Release](https://img.shields.io/github/v/release/akshaynexus/OneiOS?label=Download&style=flat-square&logo=github&color=brightgreen)](https://github.com/akshaynexus/OneiOS/releases/latest)
 ![Device](https://img.shields.io/badge/Primary-Galaxy%20S24%20Ultra%20%7C%20SM8650-555555?style=flat-square)
@@ -8,6 +9,8 @@ Run **iOS 27** side by side with One UI on a rooted **Samsung Galaxy S24 Ultra**
 ![Runtime](https://img.shields.io/badge/Runtime-Rust%20%2B%20metal2vulkan--rt-DEA584?style=flat-square&logo=rust&logoColor=white)
 [![Tracker](https://img.shields.io/badge/Status-iOSOnAnd%20Tracker-2EA44F?style=flat-square)](https://hackios.appaiproxy.com/device/s24-ultra)
 [![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
+
+**Community:** [Official OneiOS Discord](https://discord.gg/wpWrNSDP7v)
 
 [What works](#what-works) · [Devices](#devices) · [Install and build](#install-and-build) · [Desktop GUI](#desktop-gui-optional) · [Known issues](#known-issues) · [Repository layout](#repository-layout) · [Credits](#credits) · [License](#license)
 
@@ -58,7 +61,26 @@ See the [upgrade results](docs/migration-24b156-2026-12-04.md#s24-ultra-upgrade-
 
 ## Devices
 
-Primary tested target: **Galaxy S24 Ultra** (`SM-S928B`, SM8650). Community hardware boots are now confirmed on the **Galaxy S25 Ultra** (`SM-S938B`/`U`) and **Galaxy S26 Snapdragon** (`SM-S942U1`/`SC-51G`, locked 120 Hz), with additional host profiles merged into `main` for the **S25, S25+, S26 Ultra, S26 Exynos, S23, and Galaxy A56** without altering S24 Ultra defaults.
+Check the **model number and chipset**, not just the phone name. A device profile means OneiOS recognizes the phone; it doesn't mean every feature, firmware version, or release has been tested. Boot reports below apply only to the configurations listed in the linked notes.
+
+| Device | iOS | What to expect |
+|---|---|---|
+| [Galaxy S24 Ultra](docs/hardware.md) (`SM-S928B`, Snapdragon) | 27.0.1, 27.2.1 | **Primary test device.** Home Screen, GPU acceleration, and return to One UI tested. |
+| [Galaxy S25 Ultra](docs/s25.md) (`SM-S938B`, `SM-S938U`) | 27.0.1, 27.2.1 | Community reports confirm Home Screen and return to One UI on those variants. |
+| [Galaxy S26 Snapdragon](docs/s26.md) (`SM-S942U1`, `SC-51G`) | 27.0.1, 27.2.1 | Home Screen on `SM-S942U1` with 27.2.1; Home Screen and return to One UI reported on `SC-51G` with 27.0.1. These results don't cover Exynos. |
+| [Galaxy S25](docs/s25.md) (`SM-S931B`) | 27.0.1 | Experimental. Fork boot reported; stability on current main is unverified. |
+| [Galaxy S25+](docs/s25.md) (`SM-S936B`) | 27.2.1 | Experimental. On-device sessions are documented; heat and graphics have been reported as problems. |
+| [Galaxy S26 Ultra](docs/s26.md) (`SM-S948B`) | 27 | Experimental. A fork reached the first frame with 3D acceleration; return to One UI is unverified. |
+| [Galaxy A56](docs/a56.md) (`SM-A566E`, Exynos 1580) | 16.5 | Experimental. Reached past the Lock Screen with touch on v0.1.24; stability is still limited. |
+| [Galaxy A55](docs/a55.md) (`SM-A556E`, Exynos 1480) | 16.5 | Experimental. A fork reached SpringBoard. The merged build defaults to 2D and still needs an on-device retest. |
+| [Xiaomi Mi A3](docs/laurel-sprout.md) (`laurel_sprout`) | 27.0.1, 27.2.1 | Experimental standalone Treble port. First frames on both versions; Metal acceleration verified on 27.2.1. Lock Screen and a responsive UI remain unverified. |
+| [Galaxy S26 Exynos](profiles/host-galaxy-s26-exynos-s5e9965.toml) (`m1s`, Exynos 2600) | 27 target | Profile only. Defaults to 2D; no hardware boot confirmed. |
+| [Galaxy S23](docs/s23.md) (`SM-S911B`) | 27 target | Profile only. No hardware boot confirmed. This is the base S23, not the S23+ or Ultra. |
+| [Galaxy S22+ (Snapdragon)](docs/s22.md) (`SM-S906*` / `g0q` / `SM8450`) | 27 target | Experimental hosted-only profile. No hardware boot confirmed; Exynos not covered. |
+| [Galaxy Z Flip6](docs/flip6.md) (`SM-F741B`) | 27 target | Profile only. Main screen targeted; no confirmed boot or cover-screen support. |
+
+<details>
+<summary>Detailed tracker results and port credits</summary>
 
 <!-- tracker:devices:start -->
 <!-- Generated by scripts/tracker/sync-readme.sh from scripts/tracker/devices.tsv and the iOSOnAnd tracker. -->
@@ -73,9 +95,12 @@ Primary tested target: **Galaxy S24 Ultra** (`SM-S928B`, SM8650). Community hard
 |  | Galaxy S26 (SM-S941/SM-S942/SC-51G, SM8850 or Exynos) — [burugou05-wq/OneiOS](https://github.com/burugou05-wq/OneiOS) · [docs/s26.md](docs/s26.md) · [tracker](https://hackios.appaiproxy.com/device/s26) | merged | unknown, iOS 27.2.1 (updated 2026-12-08) | iOS 27.2.1 (24B156) to Home Screen at locked 120 Hz on SM-S942U1 (m1q SM8850, v0.1.66 / OneOS 0.5.144): 1179x2556 @3x, 2.3-5.1 ms GPU frame times, 0 dropped frames, 43.5 C battery temp (tuned defaults merged in 1507a7f9); SC-51G Home Screen + return |
 |  | Galaxy S23 (SM-S911, SM8550) · [docs/s23.md](docs/s23.md) | merged (devices.tsv) | not on the tracker yet | — |
 | ![Galaxy A56](docs/images/a56.jpg) | Galaxy A56 (SM-A566E, Exynos 1580) — [Musicalista/OneiOS-A56](https://github.com/Musicalista/OneiOS-A56) · [docs/a56.md](docs/a56.md) · [tracker](https://hackios.appaiproxy.com/device/a56) | merged | in-progress, iOS 16.5 (20F66) (updated 2026-11-29) | iOS 16.5 (20F66) to the lock screen on device (v0.1.24); touch (0103-hid-digitizer-ios16), AIDL BT, and Xclipse amdgpu/OneiOSRadeonMetal plug-ins merged in OneiOS main (host-tested) |
+|  | Galaxy A55 (SM-A556, Exynos 1480) · [docs/a55.md](docs/a55.md) | merged (devices.tsv) | not on the tracker yet | — |
 <!-- tracker:devices:end -->
 
-> **Porting another phone?** Run `tools/probe/s25-probe.sh` on device, add a host profile, and open a PR — see [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/forks.md](docs/forks.md).
+</details>
+
+> **Porting another phone?** Start with the [device porting guide](docs/porting.md): collect a hardware baseline, add a hosted profile, and verify it before opening a PR.
 >
 > *Device photos: official Samsung product images ([samsung.com](https://www.samsung.com/us/smartphones/galaxy-s25-ultra/), Samsung Newsroom), © Samsung Electronics, used for identification. Galaxy A56 photo: [Captainmorlypogi1959 via Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Samsung_Galaxy_A56_5G_2025_(cropped).jpg) (CC BY-SA 4.0).*
 

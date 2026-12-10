@@ -9,7 +9,11 @@ inside the command (`scripts/bg.sh x env VAR=1 cmd`).
 Nothing of Apple's is ever committed or released: the IPSW parts, the image set and `kernel.kc` stay in `inputs/`
 and `out/`.
 
-### Build from one CLI
+#Experimental iOS 16.5 Xclipse plug-ins build with `oneios-tool build guest radeon`.
+Use `oneios-tool build all --with-radeon` to include the validated Radeon artifacts in a local
+runtime package; this does not change standard release defaults.
+
+## Build from one CLI
 
 Build the host tool once, then run the complete flow from a OneiOS checkout:
 
@@ -28,20 +32,24 @@ The package version defaults to the local-only `0.0.0-dev`. Useful standalone st
 $T build kernel --profile 24B156 --out cli
 $T build runtime out/stage-24B156
 $T build guest all --build 24B156
-$T build guest compat [--out DIR]                     # 3 signed BSD-2-Clause-Patent compat shims (default: out/compat)
+$T build guest compat [--out DIR]                     # 4 signed compatibility dylibs, incl. the FairPlay companion (default: out/compat)
 $T build helpers core
 $T build package 0.0.0-dev
 $T build image --help
 $T build all --no-fetch --no-package --no-pack        # standalone runtime instead of a package; no image archive
 $T build all --no-camera --no-sapd --no-fairplay     # explicitly omit those default components
-$T build guest all --no-compat                        # explicitly omit the 3 compat shims from build guest all
+$T build guest all --no-compat                        # explicitly omit the 4 compatibility dylibs from build guest all
 $T build guest metal --no-metal-rt                   # legacy bridge (missing some current frontend ABI exports)
 ```
 
 Run the runtime host suite explicitly with `$T build runtime --test`. The kernel command prints the path to pass as
-`--kernel-kc`. The guest command produces the Metal bundle, camera plugin, and the 3 signed compatibility shims
-(`liboneios-appleid.dylib`, `liboneios-activation.dylib`, `liboneios-location.dylib`, reusing the sapd build when
-sapd is enabled), and packs them into the combined boot addon (`kernel.kc.gpuaddon` + `.cdhashes`).
+`--kernel-kc`. The guest command produces the Metal bundle, camera plugin, and the 4 signed compatibility dylibs
+(`liboneios-appleid.dylib`, `liboneios-activation.dylib`, `liboneios-location.dylib`, and the FairPlay companion
+`liboneios-fairplay.dylib` from `tools/sapd/fairplay_serve.c`, reusing the sapd build when sapd is enabled), and packs
+them into the combined boot addon (`kernel.kc.gpuaddon` + `.cdhashes`). `build compat` compiles and signs all four;
+a hand-made addon may still omit the FairPlay companion, but a normal release must carry all four — the release gate
+(`oneios-tool ios check-release-addons`; [`docs/releases.md`](releases.md)) recomputes each one's CDHash from the
+addon's bytes.
 
 The CLI prints build phases, completed work, speed, and the estimated time left for phases with a measurable
 total. Interactive `build all` defaults to `--progress bars`: one live bar per lane with phase, amount, speed,
@@ -165,6 +173,19 @@ with the archive and pass it as `--kernel-kc`). What it is and its honest limits
 [userland.md](userland.md) 4a. On an **already-built** set the same patch runs in place:
 `oneios-tool image fairplay-patch out/image/24A446 --kernel /path/kernel.kc` (section 10 "corefp").
 
+**On the phone, from the installed Apple Music (2026-12-10).** A set already staged on the phone takes the same
+kit from the phone's own Apple Music, no PC and no download, through `oneios-tool image corefp-place --stage
+STAGE --out DIR` (`--apk FILE`... for the package's APKs, or `--libs DIR` for an extracted set; `--stage` is the
+stage holding `image/`, `--out` an empty folder the tool writes into). Its inputs are the installed package (the
+app reads its base APK) and the staged set's `manifest.json`; its output is `DIR/overlay/userland/corefp/...`
+(the `.so` set, `corefp.json`, `STAGED.txt`) and `DIR/manifest.json` (the set's manifest with one entry per new
+file). It prints one `@@COREFP file: PATH SHA256 BYTES` per file and `@@COREFP placed: N files; manifest.json SHA
+BYTES; CoreFP SHA`; a readable package with no `libCoreFP.so` is `@@COREFP none:` (status 0), a broken one is
+`@@COREFP error:` (status 1). The OneOS app's iOS 27 menu → *Put Apple Music's FairPlay kit into the image* runs
+root's `corefp-place APK`, which checks every line and moves the files into `image/`, rewriting `image.sha256`,
+`image.ids` and `manifest.json` atomically. [corefp.md](corefp.md) has it, and what the boot must show. Host-tested
+(not phone-booted).
+
 For `auto`, `kvm`, or `gunyah`, the builder inspects the sibling kernel build record (`xnu.macho.build.json` /
 `${kernel%.kc}.build.json`) and refuses a hosted `oneios_hosted_defconfig` (`CONFIG_XNU_HOSTED=y`) kernel unless
 `--allow-hosted-kernel` is passed, and writes `vm-backend=<val>` and `hw-backend=auto` into
@@ -207,10 +228,11 @@ image build attaches the three images with `hdiutil` (read-only, owners ignored)
 the fetch took 62 minutes (10.6 GiB at about 3 MB/s, then both decryptions), the image build 2 minutes with the
 archive (11.15 GB). The three images and the trust files are byte for byte the Linux PC's (the phone's manifest).
 
-### The iOS 16.5 (20F66) image set for the Galaxy A56 (2026-11-23)
+### The iOS 16.5 (20F66) image set for the Galaxy A56 and A55 (2026-11-23)
 
-The A56's set is iOS 16.5's own (docs/a56.md): every file from Apple's iPhone X restore file, except `kernel.kc`,
-which is the 24A446 one (section 3; `HOSTED_OUT=a56` below is the same series as the release kernel). The commands as
+The set is iOS 16.5's own (docs/a56.md, docs/a55.md): every file from Apple's iPhone X restore file, except `kernel.kc`,
+which is the 24A446 one (section 3; `HOSTED_OUT=a56` below is the same series as the release kernel). One profile and
+one built set serve both phones (the host phone does not enter the set). The commands as
 run on the Linux PC (20 cores; the OS image is a UDIF disk image, which `image build` converts: docs/image-format.md):
 
 ```sh
@@ -227,7 +249,7 @@ Result: 22 files, 8,979,698,218 bytes, `manifest.json` `9ef3423d...`; `os.img` `
 165,519 of its 179,361 files kept compressed and all readable (`image apfs-check`). On a phone the OneOS app's Make
 iOS image runs the same build with the runtime's `lib/profiles/ios-16.5-a56.toml` and its own prelink of the
 24A446 kernel (the app fetches Apple's 24A446 kernelcache first, as Update the kernel does). **Not booted**: there is
-no A56 here.
+no A56 or A55 here. The Galaxy A55 takes the same set with its `galaxy-a55` host row (2D first; docs/a55.md).
 
 ## 2. The kernel
 
@@ -855,6 +877,23 @@ With One UI running, `oneios-tool phone pull-kernel NEW_DIR` saves the current `
 `kernel.kc.hashes` before a test boot. It verifies the bytes against the phone's image manifest.
 Use `oneios-tool phone manifest NEW_DIR --stage` to restore those verified files.
 
+### Installing a signed IPA
+
+Install [ideviceinstaller](https://github.com/libimobiledevice/ideviceinstaller) on the computer running
+`oneios-tool`; use a version that supports its `install` subcommand and is available on `PATH`. With an
+iOS target already visible to libimobiledevice over USB and paired with this computer, choose its UDID
+with `idevice_id -l` and run:
+
+```sh
+oneios-tool phone install-ipa ./MyApp.ipa --ios-udid YOUR_IOS_UDID
+```
+
+The IPA must be signed and provisioned for that target; development-signed installs also need Developer
+Mode. This uses the normal iOS installer. It does not create an iOS USB connection, pair the device,
+change signing or install system apps. If only `adb devices` can see the phone, the iOS guest is not an
+install target for this command yet. Verify the requested UDID: another paired device is a valid
+destination if explicitly selected.
+
 ### System apps after an iOS upgrade
 
 With One UI running, stage the new image and a kernel built with hosted patch 0123. Before the first
@@ -891,6 +930,8 @@ T=tools/oneios-tool/target/release/oneios-tool        # cargo build --release --
 $T phone status                    # root, the host phone (host: NAME ... defaults: ...), the installed app, Treble standalone mode/slot/live xnuhost pid, the session, the boot screen, and oneios_root.sh status (or Treble log summary when oneios_root.sh is not staged); a retained PID file alone is not live
 $T phone stage runtime DIR         # an unpacked runtime package        (scripts/phone/stage.sh runtime DIR)
 $T phone stage image DIR           # kernel.kc, kernel.kc.hashes, manifest.json, overlay/... at their paths; with no image staged, a whole set (its manifest.json) is imported: oneios_root.sh begin/receive/finish image
+$T phone sim profiles --slot 1       # or --slot 2; supported S24/S25 Ultra already in exclusive Takeover
+                                    # read-only profile counts, no identifiers or writes; host-tested, not phone-validated
 $T phone sums                      # the staged files' sha256
 $T phone image-check               # the staged manifest.json lists the staged files (switch checks it first; xnuhost.conf skipped)
 $T phone manifest DIR --stage      # DIR's files (a new kernel.kc, kernel.kc.hashes) with the phone's manifest, their entries new
@@ -983,6 +1024,31 @@ $T cycle --only return,collect --name NAME                 # end a session that 
 A cycle takes one phone lock (`out/phone.lock` of the main checkout, also from a worktree) and refuses when
 another cycle holds it. That lock is this tool's own: **the coordinator's `phone-lock.sh` is still the lock between
 agents** until the two are one.
+
+### Apple ID sign-in: check the runtime, kernel, and boot add-on
+
+A normal local runtime build packages the Apple ID compatibility shim in the boot add-on. The shim
+is enabled by default **when the add-on is loaded, the selected guest kernel includes hosted patch 0124,
+and the shim is present**. This is not proof that an Apple account can sign in. The standard runtime
+does not include standalone `sapd-ios`, the separate FairPlay userspace bridge, or Apple's assets.
+[Guest build and troubleshooting details](sapd.md).
+
+1. **Check the artifact, not just the build output.** In the runtime archive's boot add-on CDHash list,
+   look for `addons/liboneios-appleid.dylib`. Use `kernel/gpuaddon.cdhashes` for 24A446 or
+   `kernel/24B156/gpuaddon.cdhashes` for 24B156. A prebuilt Metal directory may not contain the same shims.
+2. **Check what the phone actually booted.** Install the intended OneiOS runtime and use **Update the kernel**
+   for that image's exact iOS build, then start a fresh guest session. `oneios-tool phone status` and
+   `oneios-tool phone image-check` can check the staged versions and files. An image-specific
+   `kernel.kc.gpuaddon` takes precedence over the runtime fallback; if present, verify that it came from
+   the intended build before changing it. Do not replace the Data seed to troubleshoot sign-in.
+3. **Check the switches.** In OneOS Switches or `oneios-tool phone conf show`, check for saved overrides
+   `oneios-appleid-compat=0` or `sheng-gpu-addon=0`. If you intended to test the release defaults, remove
+   just those overrides and restart the guest. Do not change the device identity or disable security checks.
+4. **Separate loading from sign-in.** In the fresh session log, check the guest build and the boot add-on
+   load result first. Then test ordinary sign-in with your own account and its normal Apple verification.
+   If Apple's web sign-in fails too, address the account or network problem there first. If only OneiOS
+   fails, record the exact error, app/runtime/kernel and guest build versions, and the relevant log lines.
+   Redact credentials, verification codes, account identifiers, device identifiers, and tokens before sharing.
 
 ### The same by hand (when the CLI fails or lacks a command)
 
@@ -1106,6 +1172,9 @@ whole table; xnuhost's log has the line at its start. On another phone the defau
 `runtime/bridges/hw/host_device.rs` apply ([hardware.md](hardware.md) 7h); `--host-device none` (or
 `ONEIOS_HOST_DEVICE=none` for the ctl tools) runs today's defaults, `--host-device NAME` forces a row.
 
+For a new device, start with the [device porting guide](porting.md) and its Rust CLI hardware baseline.
+The historical S25 capture below is supplemental, not the generic first step.
+
 **Galaxy S25 probe:** `tools/probe/s25-probe.sh` is a read-only script for the phone (root, One UI running): CPU,
 kernel config, KGSL, panel, touch, haptics, battery, Bluetooth HAL kind, SELinux. `adb push
 tools/probe/s25-probe.sh /data/local/tmp/` then `adb shell su -c 'sh /data/local/tmp/s25-probe.sh'` (`... s25-probe.sh s25-plus` on an S25+: the output names only); it prints the
@@ -1190,7 +1259,7 @@ and looks further; with nothing found it ends with status 1 and lists the places
 which checkout and how it was found; `$T app dir` prints the path alone. `cycle` (section 6) uses the same lookup.
 By hand, and what the tool runs:
 
-Repo `akshaynexus/OneOS`, branch `oneios`. Every OneiOS pull request, push to `main` and release builds the APK
+Repo `akshaynexus/OneOS`, branch `oneios`. Every OneiOS pull request and release builds the APK
 from the head of that branch (`./gradlew test assembleFullDebug`, and `./gradlew test` on macOS; the job `apk` of
 `.github/workflows/release.yml`, [releases.md](releases.md)). A push to `oneios` itself runs the fork's own
 `.github/workflows/oneios-apk.yml`: it builds the full debug APK (the workflow's own `GITHUB_TOKEN` reads the SESL
@@ -1288,6 +1357,14 @@ Since 2026-11-25 a release takes each plug-in build (the Metal plug-in of 27.0.1
 A56's) from `out/release-cache/NAME/KEY/` when its inputs (the git trees it reads, the reference checkouts' commits, the
 toolchain) are those of an earlier build, and builds only what changed: a runtime-only release no longer rebuilds them
 (10-20 minutes before).
+
+The local release and GitHub Actions use the same read-only boot add-on verifier. It checks the
+archived companions against their CDHash lists and the kernel records against this checkout.
+Local kernel overrides must be supplied as a pair: `ONEIOS_RELEASE_KERNEL_24A446` and
+`ONEIOS_RELEASE_KERNEL_24B156` point to the two verified kernel output directories. Overrides do
+not skip the package checks. The stricter local SAPD preflight rejects incomplete kits; see
+[the SAPD build notes](sapd.md) for which files are checked.
+
 `scripts/release/release.sh VERSION [--build-only]` (run under `scripts/bg.sh`) builds the same files on the build
 machine, runs CI's checks and the host tests in parallel, and publishes the release without waiting for the
 runners. Its runtime carries the Metal plug-in and the capture plug-in, built from HEAD in the runtime lane
@@ -1366,7 +1443,8 @@ oneios-tool ios tbd-diff A B                                               # two
   entitlements; signed once and again), and the five helpers of `userland/helpers/build.sh` byte for byte. No bundle seal
   (`_CodeSignature/CodeResources`): the kernel checks a mapped library by its CDHash alone.
 - `ios macho-check`: arm64e, platform iOS, signed with 4 KiB pages, every library has a stub, every undefined symbol
-  is exported by the library it is bound to (re-exports followed). `--local FILE` names a dylib that travels with
+  is exported by the library it is bound to (re-exports followed; a stub that lists a library only under the sibling
+  ABI, as Apple's SDK stubs do under `arm64e-ios`, counts for `arm64-ios` too). `--local FILE` names a dylib that travels with
   the file; `--sdk` checks against the SDK's stubs instead. It reads the load commands, the symbol table and the
   stubs itself (the script needed `llvm-nm`, `llvm-objdump` and PyYAML); its reports are the script's, line for line,
   on 11 of 11 cases (with both sets of stubs and the Metal bundle).
@@ -1374,6 +1452,12 @@ oneios-tool ios tbd-diff A B                                               # two
 **The Metal plug-in's build (2026-11-23).** `userland/metal/build.sh turnip` sets Turnip's build directory up again when
 the inputs of its cross file changed (record: `out/metal/root/build/mesa-tu-ios27.cross-inputs`); the copies of
 `userland/metal/patches/metal2vulkan` are not applied (docs/gpu.md section 7, "Build notes").
+The default Metal staging call also stays compatible with macOS's Bash 3.2: its optional `--rt` flag is added only for
+`METAL_RUNTIME=rt`, without expanding an empty array under `set -u`.
+
+The reusable macOS workflow builds Metal and the camera plug-in through `oneios-tool build guest metal` and
+`oneios-tool build guest camera` for the same selected guest build. The runtime setup script still honors
+`SETUP_QEMU=0` (skip QEMU) and `SKIP_TOOL_BUILD=1` (skip building the Rust CLI).
 
 **Trust.** The guest runs a binary whose CDHash is in a trust cache. Ours get there through the image hook: it reads
 the CDHash from each signed Mach-O it places and writes `overlay/userland/owner-trust.json` ([userland.md](userland.md)).

@@ -1,6 +1,6 @@
 # GPU: virtio-gpu 3D on the phone's Adreno
 
-> **The Galaxy A56 (Xclipse 540, iOS 16.5)** has its own GPU port, Metal on Mesa radeonsi without Vulkan: [a56-gpu.md](a56-gpu.md) (2026-11-24).
+> **The Galaxy A56 (Xclipse 540, iOS 16.5)** has its own GPU port, Metal on Mesa radeonsi without Vulkan: [a56-gpu.md](a56-gpu.md) (2026-11-24). The **Galaxy A55 (Xclipse 530)** shares the amdgpu render node but not yet the renderer: its first path is 2D (`gpu=2d`, [a55.md](a55.md)).
 
 Owner: fable-gpu. Date: 2026-11-10. The Metal path of OneiOS, as Droid-VM runs it on the same SoC: the guest's
 Metal plug-in runs Turnip, Turnip speaks the drm/msm protocol over virtio-gpu's DRM native context, and the host
@@ -31,6 +31,8 @@ drm2kgsl (external/virglrenderer src/drm/drm2kgsl, linked in) -> ioctl on /dev/k
 ```
 
 ## 2. Host side (`runtime/xnuhost`)
+
+The [frame handoff changes](idroid-frame-handoff.md) retain disjoint DRM damage and publish simultaneous virtio-GPU fence completions with one queue notification. They do not change render resolution.
 
 The host side is Rust since 2026-11-23 (branch `rust-runtime`; until then the same files in C: `src/virtio_gpu.c`,
 `src/gpu3d.h`/`.c`, `src/gpu3d_kgsl.c`, `tools/gpuctl.c`, built by `runtime/xnuhost/Makefile`). Every behaviour, log
@@ -777,14 +779,26 @@ or loaded from descriptor data, not from a host mapping that went away. Not yet 
 The reset in that console (`reboot,tz-xpu-uio`) came about 400 s after the last fault, in a later xnuhost session,
 with no kernel line before it. So the faults may not be what TrustZone reacts to directly.
 
-What runs now: a thread (`kgsl-svm-faults`) blocks reading `/dev/kmsg`, a read per record with no polling. For each
-of this process's `GPU PAGE FAULT` lines it logs `gpu: kgsl-svm: GPU page fault at 0x..: slice S (context N (name) |
-no context); submits refused from now on for ...`. Every context with GPU work at that moment, plus the slice's
-owner, loses its device: its submits are refused, the fault counter goes up, and its fences retire. The same shader
-then cannot fault again and again.
+The `kgsl-svm-faults` thread reads this process's GPU page-fault records from `/dev/kmsg`. By default it
+cuts off contexts with work in flight and the faulting slice's owner: future submits are refused and pending
+fences retire. This remains the behavior on the Mi A3 (SM6125) and all other chip IDs except `0x43050a00`.
 
-Host tests: `kgsl_page_fault_lines_are_parsed_for_this_process_only`,
-`a_gpu_page_fault_cuts_off_the_contexts_with_work_on_the_gpu`.
+**Galaxy S23 exception ([#195](https://github.com/akshaynexus/OneiOS/pull/195)).** On the Adreno 740 variant
+with chip ID `0x43050a00`, the SVM renderer logs `contexts kept alive` and still forwards subsequent submits.
+It can map guards above the normal SVM window, up to but not including `0x80_0000_0000` (512 GiB).
+The lower bound, overlap checks and 16-guard cap are unchanged; other chips still use their normal SVM window.
+When no guard is mapped the fault line says why (2026-12-10): `no guard: outside [start, end)`, `16 guards already`,
+`no free window`, `KGSL alloc of N KiB: <error>` or `map at 0x..: <error> (<what /proc/self/maps has there>)`. The S23's
+boot 19 (v0.1.72) logged `no guard` for all 128 faults at `0x4be0026000` and nearby, inside the limit: the next boot
+shows which step KGSL refuses. Host test: `a_guard_that_cannot_be_mapped_says_why`.
+
+The contributor reported a short boot to the UI on a Galaxy S23 `SM-S911B` with iOS 27.2.1 (`24B156`),
+the PR runtime and v0.1.71 kernel and Metal components. That session showed no submit cutoff, GPU reset,
+or backboardd respring after the reported faults. Long sessions, screen-off/on, and slice exhaustion
+were not tested. This is containment, not a fix for the underlying GPU page faults.
+
+Host regression tests cover the chip-specific submit policy, guards above the ordinary window, and both
+exclusive upper bounds. They use simulated KGSL devices, not an additional phone run.
 
 Read-only checks on the phone (2026-12-01): `ft_pagefault_policy=0x0` (no GPU halt on a fault), `ft_policy=0xC2`, and
 `snapshot/snapshot_crashdumper=1`. Not changed. A guess still to test: KGSL's recovery snapshot (the crash dumper) may
@@ -799,7 +813,7 @@ single fault, again at `0x77A5A6000` (the nearest mapping `[0x744CE6000, 0x744CE
 - A BO that needs the range takes it: the guard is dropped (`gpu: kgsl-svm: guard [..] given to a BO at 0x..`).
 - Before each `GPU_COMMAND`, a known address that neither a guard nor a BO covers gets its guard back (`... mapped
   again for 0x..`).
-- Every new fault the `/dev/kmsg` watcher sees also gets a guard, in the largest window free of other mappings:
+- The watcher attempts to guard new faults within the allowed range, in the largest window free of other mappings:
   1 MiB, 64 KiB, or the page. At most 16 guards.
 
 At start the log line is `gpu: kgsl-svm: guards at GPU addresses read with no BO there: [0x715000000, +1024 KiB),
@@ -812,8 +826,11 @@ Host tests: `guards_cover_known_fault_addresses_yield_to_bos_and_come_back`, `a_
 (`ft_pagefault_policy=0x0`) and 15+ faults in a 19-minute session gave no reset, but the cut-off took backboardd's
 device at each one, so backboardd exited and SpringBoard respawned every 45-60 s (issue #186). Now:
 - `ONEIOS_KGSL_SVM_FAULT_CUTOFF=0` (set by the `galaxy-s23` host row's env; default on everywhere else) keeps the
-  contexts on the GPU after a fault; the fault line says `submits kept (ONEIOS_KGSL_SVM_FAULT_CUTOFF=0) for ...`. At
-  start: `gpu: kgsl-svm: on a GPU page fault: ... (KGSL ft_pagefault_policy X)`.
+  contexts on the GPU after a fault on any chip; since the merge of #195 (2026-12-10) the Adreno 740 keeps them by its
+  chip ID as well, and the two rules join (`cut_off_after_gpu_fault`: the chip and the setting). The fault line says
+  `contexts kept alive: ...` (`submits kept (ONEIOS_KGSL_SVM_FAULT_CUTOFF=0) for ...` before the merge). At start:
+  `gpu: kgsl-svm: on a GPU page fault: ... (Adreno 740 | ONEIOS_KGSL_SVM_FAULT_CUTOFF=0) (KGSL ft_pagefault_policy
+  X)`. A BO the host cannot back follows the same rule (`strict_unbacked`).
 - The watcher copies KGSL's own lines after each of the first 8 faults (at most 32 lines each, among the next 256
   kernel records) as `gpu: kgsl-svm: kernel: <text>`: the faulting block and the nearby mappings, which `dmesg` loses
   within minutes.
@@ -988,10 +1005,15 @@ the pageout and the unmap storm on every core) and UniXNU-zizhan's measured chan
 
 - **The animation rate.** The in-process animation manager (AnimationKit's in iOS 27, `oneios-tool sym cstr`) asks its
   CADisplayLink for 20..120 a second, 30 preferred, and the guest's display offered 24..120 Hz: light animations ran
-  at 24-40 Hz on a panel that refreshes at 120 whatever is drawn. Two fixes: `userland/metal/DisplayLinks.inc` (in
-  every process that loads the Metal plug-in but backboardd) gives that manager's links the display's own rate, ported
-  from zizhan 42629e5 (their moving fps 56.7-58.4 -> 95.3), switch `oneios-dl-full=0`; and the kernel's display
-  reports a 60..120 Hz range (`sheng-vsync-min`, default 60, `kernel/patches/oneios-hosted/display/README.md`).
+  at 24-40 Hz on a panel that refreshes at 120 whatever is drawn. `userland/metal/DisplayLinks.inc` gives that
+  manager's links the display's own rate and has a SpringBoard-only fallback for links without a recorded target class:
+  valid interactive ranges (`min >= 20`, `30 <= preferred < 120`, `min < max`, `preferred <= max`), including ranges
+  capped below 120 Hz, and legacy numeric requests from 40 through 119 fps. Idle clock ranges, fixed low-rate ranges,
+  and known non-manager targets keep their requested rate. It is ported from zizhan 42629e5 (their moving fps 56.7-58.4
+  -> 95.3), switch
+  `oneios-dl-full=0`.
+  The S24 Ultra's guest requests a fixed 120 Hz range by default (`sheng-vsync-fixed=1`); a variable range applies only
+  when explicitly opting out with `sheng-vsync-fixed=0` (`kernel/patches/oneios-hosted/display/README.md`).
 - **ASTC.** xnuhost's `astc=1` (default) keeps APPLE2 and MTL2,2 in `/product graphics-featureset-fallbacks`, so
   MobileGestalt answers DeviceSupportsASTC and CoreUI and Core Animation give ASTC images to the GPU instead of
   decoding them with ImageIO on the CPU (zizhan 46.9 -> 88.6 moving fps). NativeMetal's frontend lays the blocks out
@@ -1045,8 +1067,7 @@ scanout flush is answered only after the display helper confirmed the frame in i
 paid in every beat - and the guest's vsync tick (the work-loop timer standing in for the panel's vblank) restarted
 its cadence from the late time after every late fire, moving the phase CoreAnimation smooths deadlines over.
 
-Two switches, one boot (both opt-in; the S24 Ultra defaults stay until an A/B boot proves them, the owner's rule of
-2026-11-29):
+Two pacing controls. The generic default is `done`; the S24 Ultra host row selects `display-ack=send` from its Boot 15k/15l configuration. The vsync grid is added when `send` is active:
 
 - `display-ack=send` (xnuhost conf; default `done` = the old behaviour): the guest's direct-path flush is answered as
   soon as the frame is queued to the display helper (`DisplayBackend::Shm`, while at most `DIRECT_SLOTS - 1` frames are
@@ -2282,10 +2303,14 @@ waits, answer `iosurfaceReadOnlyTextureAlignmentBytes` as 16 (`iosurfaceTextureA
 `cameracaptured`'s `NBComputeEncoder globalTraceObjectID` / `NBFunction returnType`/`arguments` / `NBTexture
 isCompressed`, honor `tQuietProblems` in `NBLOG`, skip `MH_MAGIC_64` Apple-GPU binary archives and `tile_*` kernels in
 `PrimeShaders.h`, and key `PrimeShaders.h::buildId()` by Turnip's `-Dtu-build-id` (`OneiOSTurnipBuild.h`) rather than
-the dylib's per-link `LC_UUID`. `DisplayLinks.inc` restricts unmarked pre-existing ProMotion display-link promotion to
-`SpringBoard`'s interactive animation ranges (`min >= 20`, `max >= 120`, `30 <= preferred < 120`) so idle `10..120/10`
-and `15..120/15` links and other processes' pre-existing 30/60 Hz links stay at their asked rate instead of redrawing a
-still home screen at 98 fps. Host-tested 2026-11-29 (`rt` lib
+the dylib's per-link `LC_UUID`.
+`DisplayLinks.inc` matches AnimationKit's animation manager through its class hierarchy. For unclassified SpringBoard
+display links it promotes valid interactive ranges (`min >= 20`, `30 <= preferred < 120`, `min < max`, `preferred <= max`) even when
+the requested maximum is capped below 120 Hz, and legacy numeric requests from 40 through 119 fps. Idle 10..120/10
+and 15..120/15 links, fixed low-rate ranges, and known non-manager targets keep their asked rates; other processes are untouched. This source
+change needs a built plug-in and phone boot before it is considered verified.
+
+Host-tested 2026-11-29 (`rt` lib
 tests 225/225, bridge unit tests 4/4, `abi_smoke` 56/56 on Intel Vulkan with 80 MiB default -> 12 MiB client footprint,
 `--cfg m2v_gpu` 50/50 pool/places/staging + 85/85 barrier/swizzle/over tests on Intel Iris Xe, `oneios-ios` 24 unit +
 3 integration tests including pinned `NativeBridgeMetalFrontend.mm` verification); not yet booted on the phone.

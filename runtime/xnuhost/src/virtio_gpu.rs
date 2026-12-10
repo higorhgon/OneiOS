@@ -207,18 +207,18 @@ fn convert(to: &mut [u8], from: &[u8], format: u32, pixels: usize) {
     match format {
         FMT_BGRA | FMT_BGRX => to.copy_from_slice(from),
         FMT_RGBA | FMT_RGBX => {
-            for (t, f) in to.chunks_exact_mut(4).zip(from.chunks_exact(4)) {
+            for (t, f) in to.as_chunks_mut::<4>().0.iter_mut().zip(from.as_chunks::<4>().0) {
                 t.copy_from_slice(&[f[2], f[1], f[0], f[3]]);
             }
         }
         FMT_ARGB | FMT_XRGB => {
-            for (t, f) in to.chunks_exact_mut(4).zip(from.chunks_exact(4)) {
+            for (t, f) in to.as_chunks_mut::<4>().0.iter_mut().zip(from.as_chunks::<4>().0) {
                 t.copy_from_slice(&[f[3], f[2], f[1], f[0]]);
             }
         }
         _ => {
             // ABGR, XBGR
-            for (t, f) in to.chunks_exact_mut(4).zip(from.chunks_exact(4)) {
+            for (t, f) in to.as_chunks_mut::<4>().0.iter_mut().zip(from.as_chunks::<4>().0) {
                 t.copy_from_slice(&[f[1], f[2], f[3], f[0]]);
             }
         }
@@ -1381,9 +1381,18 @@ impl Gpu {
     /// A missing ring drains the whole context on teardown.
     fn retire(&self, ctx: u32, ring: Option<u32>, fence: u64) {
         let done = lock(&self.lanes).fences.take_completed(ctx, ring, fence);
-        for p in done.into_pending() {
-            self.push_pending(&p);
+        let Some(first) = done.first else { return };
+        if done.rest.is_empty() {
+            self.push_pending(&first);
+            return;
         }
+
+        // These fences are already complete. Return them in submission order under one device lock,
+        // then notify once. The generation check remains serialized with queue reset.
+        let Some(dev) = self.dev() else { return };
+        let guard = dev.lock();
+        let generation = self.gen.load(Ordering::Acquire);
+        guard.push_batch(0, done.into_pending().filter(|p| p.gen == generation).map(|p| (p.head, p.written)));
     }
 
     fn hold(&self, p: Pending) {
@@ -1616,7 +1625,7 @@ impl Gpu {
         let chunks = b.prepare_guest_blob(&entries)?;
         let elapsed = start.elapsed().as_micros();
         let n = PREPARED_BLOBS.fetch_add(1, Ordering::Relaxed);
-        if n == 0 || n % 1024 == 0 {
+        if n.is_multiple_of(1024) {
             logi!("virtio-gpu: prepared blob #{} outside the command lane ({} us)", n + 1, elapsed);
         }
         Some(PreparedBlob { request, chunks })
@@ -1641,7 +1650,7 @@ impl Gpu {
         // first 32, then every 1024th.
         let refuse = |why: std::fmt::Arguments| {
             let k = BLOB_REFUSED.fetch_add(1, Ordering::Relaxed);
-            if k < 32 || k % 1024 == 0 {
+            if k < 32 || k.is_multiple_of(1024) {
                 logi!(
                     "virtio-gpu: blob {} of context {} refused ({} so far): mem {} flags {:#x}, {} bytes, {} entries: {}",
                     res,
@@ -2371,7 +2380,7 @@ fn preflight_blob_request_with(request: &[u8], ram_contains: impl Fn(Entry) -> b
     let bytes = body.get(32..32 + n as usize * 16)?;
     let mut entries = Vec::with_capacity(n as usize);
     let mut total = 0;
-    for bytes in bytes.chunks_exact(16) {
+    for bytes in bytes.as_chunks::<16>().0 {
         let e = Entry::decode(bytes);
         if e.length == 0 || (e.addr | u64::from(e.length)) & 0xfff != 0 || !ram_contains(e) {
             return None;

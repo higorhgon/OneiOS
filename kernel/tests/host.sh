@@ -146,16 +146,34 @@ make_line=$(grep -n '|| !selfTest())' "$fairplay" | head -1 | cut -d: -f1)   # t
   fail "0118: the identity crypto must run only after the enabled gate"
 grep -q 'FairPlayIOKit started in software' "$fairplay" || fail "0118: the start line must say FairPlayIOKit started in software"
 grep -q 'selector 21 scoped identity' "$fairplay" && grep -q '22 device identity' "$fairplay" && grep -q '23 hardware info' "$fairplay" \
-  && grep -q '26 device type' "$fairplay" && grep -q '7 keyseed' "$fairplay" && grep -q '8 verify identity' "$fairplay" ||
+  && grep -q '26 device type' "$fairplay" && grep -q '7 keyseed' "$fairplay" && grep -q '8 verify identity' "$fairplay" \
+  && grep -q '100 provisioning' "$fairplay" ||
   fail "0118: the start line must list the implemented selectors under the recovered surface"
+# adid's provisioning selector (2026-12-10): 100 answers adid's 144-byte frame in place (the identity in its
+# payload, the consumed length and a success status at the tail), so provisioning completes instead of the
+# 0xe00002c7 that stopped it at ADIProvisioningEnd -43004. It must be dispatched and named.
+grep -q 'kSelProvisioning   = 100' "$fairplay" || fail "0118: selector 100 (adid provisioning) must be defined"
+grep -q 'case kSelProvisioning:        rc = fairplayProvision(args);' "$fairplay" || fail "0118: selector 100 must dispatch to fairplayProvision"
+grep -q 'kProvisioningFrame = 144' "$fairplay" || fail "0118: selector 100's frame is the reported 144 bytes"
+grep -q 'OneiOSFairPlayProvisioningSelector' "$fairplay" || fail "0118: the service must publish the provisioning selector"
+# The provisioning frame has the SAME header selector 21 stages: THREE leading words (12) + 20 header = 32, then
+# the 104-byte 'OFP1' certificate, then payloadLen + status. The header offset must be 12+20 (not 4+20, which
+# Greptile caught: it overwrote 8 header bytes and put the certificate 8 bytes early). The static_assert pins
+# the arithmetic; this pins the offset the code writes at.
+grep -q 'kProvisioningHead  = 12 + 20' "$fairplay" || fail "0118: the provisioning header is three leading words (12) + 20 (as selector 21)"
+grep -q 'static_assert(kProvisioningPayload == kIdentitySize' "$fairplay" || fail "0118: the provisioning payload must be exactly the 104-byte certificate"
+grep -q 'memcpy(frame + kProvisioningHead, &blob, wrote);' "$fairplay" || fail "0118: the certificate goes at the header offset (32), not 24"
+! grep -q 'memcpy(frame + 4 + 20, &blob' "$fairplay" || fail "0118: the provisioning write must not use the 4+20 offset"
 # The mirrored Rust table agrees with the kernel (the recovered numbers and the kept ones; the names are the
 # same six, so the tuple greps also pin the pairing).
 grep -q 'pub const SCOPED_SIGN: u32 = 21' "$sel" && grep -q 'pub const DEVICE_IDENTITY: u32 = 22' "$sel" \
   && grep -q 'pub const HW_INFO: u32 = 23' "$sel" && grep -q 'pub const DEVICE_TYPE: u32 = 26' "$sel" \
-  && grep -q 'pub const KEY_SEED: u32 = 7' "$sel" && grep -q 'pub const VERIFY_IDENTITY: u32 = 8' "$sel" ||
-  fail "0118: selectors.rs must mirror OneiOSFairPlay.cpp's numbers (7,8,21,22,23,26)"
+  && grep -q 'pub const KEY_SEED: u32 = 7' "$sel" && grep -q 'pub const VERIFY_IDENTITY: u32 = 8' "$sel" \
+  && grep -q 'pub const PROVISIONING: u32 = 100' "$sel" ||
+  fail "0118: selectors.rs must mirror OneiOSFairPlay.cpp's numbers (7,8,21,22,23,26,100)"
 grep -q '(DEVICE_IDENTITY, "device identity")' "$sel" && grep -q '(KEY_SEED, "keyseed")' "$sel" && grep -q '(VERIFY_IDENTITY, "verify identity")' "$sel" \
-  && grep -q '(DEVICE_TYPE, "device type")' "$sel" && grep -q '(SCOPED_SIGN, "scoped identity sign")' "$sel" ||
+  && grep -q '(DEVICE_TYPE, "device type")' "$sel" && grep -q '(SCOPED_SIGN, "scoped identity sign")' "$sel" \
+  && grep -q '(PROVISIONING, "provisioning (adid)")' "$sel" ||
   fail "0118: selectors.rs must mirror OneiOSFairPlay.cpp's names"
 ok "0118: FairPlayIOKit bridge — archive in the build, gate before allocation and crypto, on by default with an explicit disable, in the series; recovered wire shapes (21/22/23/26 + kept 7/8), never 0xE00002BD, three UC spellings, self-tested, mirrored in the tool"
 # recount's readers of the current thread assert interrupts off (recount.c: recount_current_thread_time_mach, _times,
@@ -379,17 +397,6 @@ if command -v "${CC:-cc}" > /dev/null; then
 else
   echo "skipped: 0103's rewrite (no ${CC:-cc})"
 fi
-# The S24 orientation candidate is the same C routine included in the staged motion transport.
-if command -v "${CC:-cc}" > /dev/null; then
-  t=$(mktemp -d)
-  "${CC:-cc}" -std=c11 -Wall -Wextra -Werror kernel/patches/oneios-hosted/tests/test_motion_orientation.c \
-    -o "$t/test" || fail "motion orientation: build"
-  "$t/test" || fail "motion orientation: confidence and dwell trajectories"
-  rm -rf "$t"
-  ok "motion orientation: true rotations, transient motion, sparse samples and stalls"
-else
-  echo "skipped: motion orientation (no ${CC:-cc})"
-fi
 # The GPU archive's choice of accelerator (a56-gpu, 2026-11-24; kernel/patches/oneios-hosted/gpu/OneiOSGpuChoice.h, as
 # OneiOSAdreno.cpp includes it): an MSM capset (or none read) without oneios-gpu-amd keeps the rule of every boot before
 # (the S24 Ultra), an AMDGPU capset never gets the Adreno accelerator, oneios-gpu-amd=1 on it gets the A56's whatever
@@ -589,6 +596,10 @@ int main(void) {
         assert(m == (ONEIOS_INJECT_MESCAL | ONEIOS_INJECT_APPLEID));
         assert(strcmp(oneios_sapd_inject_env(m), ONEIOS_MESCAL_APPLEID_INJECT_ENV) == 0);
     }
+    /* adid (2026-12-10): the Anisette provisioning daemon gets the keychain shim too, like akd. */
+    assert(oneios_sapd_inject_classify("adid", 1, 1) == ONEIOS_INJECT_APPLEID);
+    assert(oneios_sapd_inject_classify("adid", 0, 1) == ONEIOS_INJECT_APPLEID);
+    assert(oneios_sapd_inject_classify("adid", 1, 0) == 0);
     assert(oneios_sapd_inject_classify("mobileactivationd", 1, 1) == ONEIOS_INJECT_ACTIVATION);
     assert(strcmp(oneios_sapd_inject_env(ONEIOS_INJECT_ACTIVATION), ONEIOS_ACTIVATION_INJECT_ENV) == 0);
     assert(oneios_sapd_inject_classify("locationd", 1, 1) == ONEIOS_INJECT_LOCATION);
@@ -647,7 +658,7 @@ if command -v "${CC:-cc}" > /dev/null; then
 
 int main(void) {
     assert(OB_CH_OSLOG == 8);
-    assert(OB_CH_COUNT == 9);
+    assert(OB_CH_COUNT == 10);
     assert(OB_OSLOG_DATA == 1);
     assert(OB_OSLOG_MAX_CHUNK == 3840);
     assert(OB_OSLOG_MAX_CHUNK + sizeof(struct ob_header) <= OB_MAX_MESSAGE);

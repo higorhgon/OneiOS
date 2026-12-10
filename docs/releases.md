@@ -3,6 +3,30 @@
 Owner: release-kernel. Builder: `oneios-tool build package` (`build_package.rs`). Support: `runtime/package/`, `.github/workflows/release.yml`,
 `.github/scripts/`, `kernel/publish.sh`.
 
+Default local builds include the in-tree Apple ID compatibility shim and FairPlay companion in both
+iOS 27 boot add-ons. Release checks name each included dylib and required hosted kernel patch
+(0118 and 0124) in the logs. A normal release fails if either iOS build is missing one. CI's
+development artifacts report incomplete shims; the public release job requires a refreshed, verified
+guest seed. Local `--no-metal --build-only` and `--apk-only` runs log that the runtime check was skipped.
+A boot add-on does not prove a successful sign-in. Standalone SAPD, Apple's daemon and firmware or
+asset caches are not public runtime release contents. See [the guest build guide](sapd.md#the-build).
+
+The gate is one implementation, `oneios-tool ios check-release-addons DIR --source REPO`
+(`tools/oneios-tool/crates/oneios-ios/src/addon.rs`), called by both `check-release-runtime.sh` in CI
+and `scripts/release/release.sh` locally, so its result is the same on both paths. For each kernel
+(24A446, 24B156) it reads the build record and requires hosted `0118-fairplayiokit.patch` and
+`0124-sapd-dyld-inject.patch` at the exact SHA-256 of the patch in the checkout (a record built before
+a patch changed is stale), and it unpacks the boot addon to confirm it really carries
+`addons/liboneios-{appleid,activation,location,fairplay}.dylib` and that `gpuaddon.cdhashes` names
+each one's CDHash recomputed from the addon's own bytes. A name in the list is not enough: a mismatched
+addon/list pair is refused. `cargo test -p oneios-ios addon::tests::release_` covers a complete archive,
+a missing dylib, a stale list and a stale patch record.
+
+To build a local release with fresh hosted kernels before the public kernel pins are updated, set
+both `ONEIOS_RELEASE_KERNEL_24A446` and `ONEIOS_RELEASE_KERNEL_24B156` to the source-built output
+directories. Supply the original `xnu.macho` and its build record, not a prelinked kernelcache.
+Both kernels still pass the normal package checks and the exact auth patch checks.
+
 ## What a release is
 
 Up to two assets and their checksums on a GitHub release of `akshaynexus/OneiOS`, from one run of
@@ -96,7 +120,10 @@ content-addressed file, the name its hash has in those lists, and refuses it (ex
   2026-11-15; `OneOSGuest.apk`, the fork's own in-guest app, excepted);
 - has, itself or by its hash in the APK's lists, a firmware, image or OTA name: Apple's (as above), `.img`,
   `.simg`, `.erofs`, `.ext4`, `payload.bin`, `.new.dat`, Samsung's `.tar.md5`, `.pit`, `.lz4`, `sboot*.bin`, OPPO's
-  `.ozip`, `.ofp`, `.ops`, an image's `.apex`, `.odex`, `.vdex`, `.oat`, or a `.tar`;
+  `.ozip`, `.ofp`, `.ops`, an image's `.apex`, `.odex`, `.vdex`, `.oat`, or a `.tar`. The sole exception is the
+  model-card asset `oneos_devpics.tar`, pinned to SHA-256
+  `8fc2c066c9a92862e1c1fad73ca1849144e824be44ecfecbbdecfb76d4b6b03c`; it contains only 66 PNG/WebP device
+  pictures. A changed archive hash stays blocked until its contents are reviewed;
 - is a Mach-O, an IMG4 container, an AEA archive, a dyld cache or an Android sparse image, or from 1 MiB an ext4,
   erofs or APFS volume or a `.dmg`. A `CAFEBABE` file is a fat Mach-O only when its next word is under 45; a Java
   class has its version there (kotlinx-coroutines' `DebugProbesKt.bin` at the APK's top, which the first run

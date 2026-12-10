@@ -169,6 +169,16 @@ pub const SWITCHES: &[Switch] = &[
         )
     },
     Switch {
+        part: "fork",
+        line: false,
+        ..text(
+            conf("s25-case-cpu-cap", BOOL, "0", None),
+            "Session",
+            "Galaxy S25: case temperature cap",
+            "Experimental, Takeover only on SM-S931B (pa1q / SM8750): opt in to the case-based CPU cap. Battery safeguards stay on.",
+        )
+    },
+    Switch {
         phone: Phone::Tested,
         part: "fork",
         ..text(
@@ -197,6 +207,16 @@ pub const SWITCHES: &[Switch] = &[
             "Session",
             "Takeover: swappiness",
             "Takeover only: vm.swappiness for the session (One UI's is put back on the way back); keep: not touched.",
+        )
+    },
+    Switch {
+        part: "metal",
+        warning: Some("Experimental; requires a rebuilt Metal RT add-on and has not been tested on a phone."),
+        ..text(
+            arg("oneios-blur-render-pass", BOOL, "0", None),
+            "Display",
+            "QuartzCore render-pass blur",
+            "1: request QuartzCore's alternate blur path in backboardd. 0: leave the default blur path unchanged.",
         )
     },
     text(
@@ -391,7 +411,8 @@ pub const SWITCHES: &[Switch] = &[
              it (1.3-5.7 ms of the 8.33 ms 120 Hz beat). send: while the helper has under 3 frames out unconfirmed or \
              the drm copy mailbox is empty, it is answered at enqueue so the copy runs beside the guest's next frame \
              (falling behind takes the done way back); the guest's vsync tick also stays on its absolute 1/hz grid \
-             (sheng-vsync-grid=1). The 120 fps A/B switch.",
+             (sheng-vsync-grid=1). The S24 Ultra uses send by default from its tested host profile; other hosts default \
+             to done. Override this setting for a matched pacing comparison.",
         )
     },
     text(
@@ -471,6 +492,16 @@ pub const SWITCHES: &[Switch] = &[
          2026-12-08). oneui: One UI's scaling_max_freq and cpufreq_max_limit stay as they were at the switch (the \
          S25 Ultra's default: its prime cores 3.28 instead of 4.47 GHz).",
     ),
+    Switch {
+        line: false, // The input reader logs activation only after checking the touchscreen capability.
+        ..text(
+            conf("touch-wake-gesture", BOOL, "1", Some("0")),
+            "Input",
+            "Hardware double-tap to wake",
+            "Forward a firmware wake event from the native touchscreen on supported OLED Takeover phones. \
+             This does not change touch power or firmware settings. 0: do not forward wake events.",
+        )
+    },
     text(
         conf("haptic-min-intensity", Kind::Int { min: 0, max: 1000 }, "0", None),
         "Input",
@@ -979,6 +1010,7 @@ pub const KEYS: &[Key] = &[
     headroom("ram-session-reserve"),
     flag("ram-fit"),
     flag("ram-huge"),
+    flag("ram-heap"),
     headroom("ram-gpu-reserve"),
     int("ram-pagetable-percent", 0, 50),
     int("ram-hold-percent", 0, 50),
@@ -996,6 +1028,7 @@ pub const KEYS: &[Key] = &[
     int("corner-radius", 0, 200),
     int("artwork-subtype", 0, 10000),
     flag("ios16-fixup"),
+    key("ios16-serial", Kind::Text { max_len: 20 }),
     Key { many: true, ..key("text-fixup", Kind::Text { max_len: 160 }) },
     flag("input"),
     flag("display-direct"),
@@ -1037,6 +1070,7 @@ pub const KEYS: &[Key] = &[
     flag("cpu-pin-core-ctl"),
     flag("wifi-cell-if-no-wifi"),
     flag("cell-iradio"),
+    flag("native-cellular"),
     flag("map-defer"),
     int("task-trim-idle", 1, 86400),
     flag("thermal-cap"),
@@ -1390,6 +1424,18 @@ mod tests {
         assert!(!compat.line);
         assert!(check(&compat.rule(), "0").is_ok() && check(&compat.rule(), "1").is_ok());
         assert!(check(&compat.rule(), "yes").is_err() && check(&compat.rule(), "2").is_err());
+    }
+
+    #[test]
+    fn render_pass_blur_is_an_opt_in_metal_boot_arg() {
+        let s = switch("oneios-blur-render-pass").unwrap();
+        assert_eq!(s.place, Place::BootArg);
+        assert_eq!(s.part, "metal");
+        assert_eq!(s.phone, Phone::NotBooted);
+        assert_eq!(s.default, "0");
+        assert!(s.line);
+        assert!(check(&s.rule(), "0").is_ok() && check(&s.rule(), "1").is_ok());
+        assert!(check(&s.rule(), "2").is_err() && check(&s.rule(), "yes").is_err());
     }
 
     #[test]

@@ -86,7 +86,7 @@ const NONE: &[&str] = &[];
 //     here. Marks as in docs/s25.md: [F] read from the source named, [I] inferred, [U] unknown until a phone shows it.
 // Match strings: the model prefixes and codenames are the phone gates' (scripts/port/verify-host.sh, docs/a56-oneos-fork.md);
 // a SoC or platform match alone means "this SoC's entry" (the S24 and S24+ on SM8650 get the S24 Ultra's: pen=auto finds no pen there).
-static TABLE: [HostDevice; 11] = [
+static TABLE: [HostDevice; 13] = [
     // The home device. [F] SM-S928*, e3q, SM8650 (verify-host.sh, the OneOS fork's gate); platform pineapple [F] (the
     // stock device tree, qcom/pineapple-v2.dts, docs/hardware.md). Defaults: pen=auto, encoder=auto (below).
     // The model prefix takes every S24 Ultra model number (docs/hardware.md 7h, "The S24 Ultra's models"; the record
@@ -473,6 +473,50 @@ static TABLE: [HostDevice; 11] = [
         env: NONE,
         takeover: false,
     },
+    // Galaxy A55 5G (SM-A556, a55x, Exynos 1480), docs/a55.md, profiles/host-galaxy-a55-s5e8845.toml. [F] the phone's
+    // own kernel (6.1.162-android14-11, read in a chroot on 2026-12-05): /sys/devices/soc0/machine "Samsung A55X MEA
+    // OPEN board based on S5E8845", the device tree's compatible samsung,s5e8845; the OneOS profile's probe of
+    // 2026-11-08 (SM-A556B, a55x, s5e8845, one 1080x2340 panel on port 131, density 450, backlight panel max 761,
+    // sec_touchscreen, composer3). [F] the DRM facts: /dev/dri/renderD128 reports the amdgpu UAPI, version 3.42.0,
+    // device 0x73a0, family 147 (AMDGPU_FAMILY_XCLIPSE), 2 CUs, 1 shader engine; /dev/udmabuf 64 MiB / 1024 runs.
+    // The panel: the DRM connector's modes 1080x2340@120/60 [F]. No KGSL (Xclipse 530 on sgpu/amdgpu).
+    // gpu=2d [I] (2026-12-05, the first path): the 3D renderer is the A56's Xclipse 540 (GFX11) plug-in, untested on
+    // this older GFX10.3 part, so the first A55 boot composites on the CPU. gpu=auto (or the image's xnuhost.conf)
+    // can try the renderer later, once a phone has run its self-test.
+    // The guest frame 720x1560 @2x at 60 Hz [I]: the A56's (the same 360x780 points as 1080x2340 @3x, 2.25x fewer
+    // pixels for the CPU compositor; the display helper scales it to the panel). return-graceful-ms=4000 [I] (the
+    // same hosted kernel 0106 window as the A56's); astc=0 (as the A56: ASTC was measured on an Adreno phone only).
+    // ios16-serial=ONEIOS16A55: iOS 16.5's About shows this phone's serial, not the A56's ONEIOS16A56 (the default;
+    // made up either way, never an Apple serial).
+    // ram-heap=1 [F] (2026-12-06): the phone's sgpu calls dma_buf->ops->get_flags on every PRIME import
+    // (amdgpu_dma_buf.c:361), which a udmabuf lacks (oops at NULL-4, docs/a55.md); the guest's RAM is 4 MiB dma-bufs of
+    // /dev/dma_heap/system instead, which have the op (4 MiB: measured 2026-12-08, a late chunk's page map 5.2 us
+    // against 11.4 us at 16 MiB).
+    // Haptics: sec_vibrator_inputff is an evdev force-feedback device [F], so the default evdev search stays and the
+    // A56's treble haptics is not set. Touch, battery and thermal node names [U]: samsung stays. ARMv8.2 with no PAC
+    // [F] (cpuinfo has no paca/pacg), so non-pac-emu=auto turns on.
+    HostDevice {
+        name: "galaxy-a55",
+        label: "Galaxy A55 (SM-A556, Exynos 1480)",
+        models: &["SM-A556"],
+        devices: &["a55x"],
+        socs: &["s5e8845"],
+        platforms: &["s5e8845"],
+        config: &[
+            "gpu=2d",
+            "panel-fallback=1080x2340@120",
+            "width=720",
+            "height=1560",
+            "scale=2",
+            "hz=60",
+            "return-graceful-ms=4000",
+            "astc=0",
+            "ios16-serial=ONEIOS16A55",
+            "ram-heap=1",
+        ],
+        env: NONE,
+        takeover: false,
+    },
     // Xiaomi Mi A3 (laurel_sprout, SM6125 / Snapdragon 665 / Trinket; docs/laurel-sprout.md,
     // profiles/host-xiaomi-mi-a3-sm6125.toml). [F] Mi A3, laurel_sprout, SM6125/Trinket, platform trinket
     // (akshaynexus/iOSPlus10 laurel-sprout b2ffcac): 4x Kryo 260 Gold (0x51AF8002) + 4x Kryo 260 Silver (0x51AF8014),
@@ -532,8 +576,6 @@ static TABLE: [HostDevice; 11] = [
     // must take the main panel's device — which one it picks is [U] until a phone run.
     // Not set (all [U]): session-mode=takeover (first port: hosted only, takeover: false), encoder,
     // a backlight cap (panel0-backlight max 12750 [F], no cap assumed), the thermal trips.
-    // This row sits before galaxy-s23 on purpose: the S23 must stay the last row
-    // (tools/oneios-tool devices.rs, the_manifest_lists_every_host_row).
     HostDevice {
         name: "galaxy-flip6",
         label: "Galaxy Z Flip6 (SM-F741, SM8650)",
@@ -615,6 +657,26 @@ static TABLE: [HostDevice; 11] = [
             "ONEIOS_KGSL_SVM_ALIAS=1",
         ],
         takeover: true,
+    },
+    // Galaxy S22+ (Snapdragon 8 Gen 1 / SM8450; live device extraction 2026-12-06). [F] SM-S906*, g0q, SM8450, platform taro.
+    // Kernel 5.10 non-GKI (no /dev/udmabuf), Adreno 730v2 (gen7-0-1), 1080x2340@120 panel.
+    // CPU: 1x X2 + 3x A710 + 4x A510, all Arm 0x41 -> topology rule makes A510 cluster E, rest P.
+    // Risk: kernel.panic_on_rcu_stall=1, softdog.soft_panic=1 -> must leave a little core free for RCU.
+    HostDevice {
+        name: "galaxy-s22-plus",
+        label: "Galaxy S22+ (SM-S906, SM8450)",
+        models: &["SM-S906"],
+        devices: &["g0q"],
+        socs: &["SM8450"],
+        platforms: &["taro"],
+        config: &[
+            "panel-fallback=1080x2340@120",
+            "corner-radius=34",
+            "gpu=auto",
+            "session-mode=hosted",
+        ],
+        env: NONE,
+        takeover: false,
     },
 ];
 
@@ -752,6 +814,16 @@ fn compatible_has(list: &str, name: &str) -> bool {
 /// The entry the facts match and the fact that matched it: "ro.product.model=SM-S928B".
 pub fn host_match(f: &HostFacts) -> Option<(&'static HostDevice, String)> {
     let any_case = |list: &[&str], value: &str| !value.is_empty() && list.iter().any(|s| s.eq_ignore_ascii_case(value));
+    // Do not apply this unverified port to other SM8450 phones or the Exynos S22+.
+    if let Some(e) = TABLE.iter().find(|e| {
+        e.name == "galaxy-s22-plus"
+            && e.models.iter().any(|m| f.model.starts_with(m))
+            && any_case(e.devices, &f.device)
+            && any_case(e.socs, &f.soc_model)
+    }) {
+        return Some((e, format!("ro.product.model={}", f.model)));
+    }
+    let candidates = || TABLE.iter().filter(|e| e.name != "galaxy-s22-plus");
     if !f.model.is_empty() {
         let model_matches = |e: &&HostDevice| e.models.iter().any(|m| f.model.starts_with(m));
         let hw_agrees = |e: &&HostDevice| {
@@ -763,15 +835,15 @@ pub fn host_match(f: &HostFacts) -> Option<(&'static HostDevice, String)> {
                     && (e.socs.iter().any(|n| compatible_has(&f.compatible, n))
                         || e.platforms.iter().any(|n| compatible_has(&f.compatible, n))))
         };
-        if let Some(e) = TABLE.iter().filter(model_matches).find(hw_agrees).or_else(|| TABLE.iter().find(model_matches))
+        if let Some(e) = candidates().filter(model_matches).find(hw_agrees).or_else(|| candidates().find(model_matches))
         {
             return Some((e, format!("ro.product.model={}", f.model)));
         }
     }
-    if let Some(e) = TABLE.iter().find(|e| any_case(e.devices, &f.device)) {
+    if let Some(e) = candidates().find(|e| any_case(e.devices, &f.device)) {
         return Some((e, format!("ro.product.device={}", f.device)));
     }
-    for e in &TABLE {
+    for e in candidates() {
         for soc in e.socs {
             if !f.soc_model.is_empty() && soc.eq_ignore_ascii_case(&f.soc_model) {
                 return Some((e, format!("ro.soc.model={} (the SoC's entry)", f.soc_model)));
@@ -781,12 +853,12 @@ pub fn host_match(f: &HostFacts) -> Option<(&'static HostDevice, String)> {
             }
         }
     }
-    if let Some(e) = TABLE.iter().find(|e| any_case(e.platforms, &f.platform)) {
+    if let Some(e) = candidates().find(|e| any_case(e.platforms, &f.platform)) {
         return Some((e, format!("ro.board.platform={} (the SoC's entry)", f.platform)));
     }
     if !f.compatible.is_empty() {
         let has = |list: &[&str]| list.iter().any(|n| compatible_has(&f.compatible, n));
-        if let Some(e) = TABLE.iter().find(|e| has(e.socs) || has(e.platforms)) {
+        if let Some(e) = candidates().find(|e| has(e.socs) || has(e.platforms)) {
             return Some((
                 e,
                 format!("the device tree's compatible {} (the SoC's entry)", truncate(&f.compatible, 120)),

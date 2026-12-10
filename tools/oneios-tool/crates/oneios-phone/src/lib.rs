@@ -15,6 +15,7 @@ pub mod devices;
 pub mod host;
 pub mod hw;
 pub mod identity;
+mod install_ipa;
 pub mod kb;
 pub mod local;
 pub mod log;
@@ -46,6 +47,14 @@ pub struct Cli {
 
 #[derive(clap::Subcommand)]
 pub enum Command {
+    /// Install a signed IPA on an explicitly selected, already paired iOS device, using ideviceinstaller
+    InstallIpa {
+        /// Path to a local .ipa archive
+        ipa: std::path::PathBuf,
+        /// The iOS device UDID shown by libimobiledevice, not the Android ADB serial
+        #[arg(long)]
+        ios_udid: String,
+    },
     /// Run or report a native-display benchmark (logs stay local)
     Benchmark {
         #[command(subcommand)]
@@ -431,6 +440,12 @@ pub enum SimCommand {
     },
     /// Pre-switch eSIM & eUICC readiness check (eUICC state, slot-switch mode, active/stored counts, LPA services)
     Esim,
+    /// Read eSIM profile counts in a running iOS Takeover session (no changes)
+    Profiles {
+        /// Physical modem slot to query; this does not select or change the active SIM
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=2))]
+        slot: u8,
+    },
     /// Probe Samsung `rild` AIDL `IRadio*` v2 HALs over `/dev/binder` using `cellctl` (read-only by default; `--live` in a session)
     Probe {
         /// Restrict to slot 1 or 2 (default: both slots)
@@ -608,6 +623,13 @@ fn phone_log(serial: Option<&str>, a: LogArgs) -> anyhow::Result<()> {
 pub fn main(cli: Cli) -> i32 {
     let serial = cli.serial.as_deref();
     let result = match cli.command {
+        Command::InstallIpa { ipa, ios_udid } => {
+            if serial.is_some() {
+                Err(anyhow::anyhow!("install-ipa does not use --serial; choose the paired iOS target with --ios-udid"))
+            } else {
+                install_ipa::run(&ipa, &ios_udid)
+            }
+        }
         Command::Benchmark { command } => benchmark::execute(serial, command),
         Command::SparseWrite { out, gunzip, expect_size } => phone::sparse_write(&out, gunzip, expect_size),
         Command::Standby { label, count } => Adb::connect(serial).and_then(|adb| standby::run(&adb, &label, count)),
@@ -658,6 +680,7 @@ pub fn main(cli: Cli) -> i32 {
             None => sim::status(&adb, true, &None),
             Some(SimCommand::Status { detail, save }) => sim::status(&adb, detail, &save),
             Some(SimCommand::Esim) => sim::esim(&adb),
+            Some(SimCommand::Profiles { slot }) => sim::profiles(&adb, slot),
             Some(SimCommand::Probe { slot, binary, live, timeout_ms, save }) => {
                 sim::probe(&adb, slot, binary.as_deref(), live, timeout_ms, &save)
             }
@@ -858,6 +881,17 @@ mod cli_tests {
     }
 
     #[test]
+    fn phone_install_ipa_requires_explicit_ios_target_and_has_no_system_mode() {
+        let udid = "00008030-001A2B3C4D5E6F78";
+        assert!(TestPhoneCli::try_parse_from(["phone", "install-ipa", "App.ipa"]).is_err());
+        assert!(
+            TestPhoneCli::try_parse_from(["phone", "install-ipa", "App.ipa", "--ios-udid", udid, "--system",]).is_err()
+        );
+        let parsed = TestPhoneCli::try_parse_from(["phone", "install-ipa", "App.ipa", "--ios-udid", udid]).unwrap();
+        assert!(matches!(parsed.cli.command, Command::InstallIpa { ios_udid, .. } if ios_udid == udid));
+    }
+
+    #[test]
     fn phone_standby_requires_a_safe_label_and_bounded_count() {
         let parsed =
             TestPhoneCli::try_parse_from(["phone", "--serial", "TEST", "standby", "ios-locked", "60"]).unwrap();
@@ -932,6 +966,10 @@ mod cli_tests {
 
         let esim = TestPhoneCli::try_parse_from(["phone", "sim", "esim"]).unwrap();
         assert!(matches!(esim.cli.command, Command::Sim { command: Some(SimCommand::Esim) }));
+        let profiles = TestPhoneCli::try_parse_from(["phone", "sim", "profiles", "--slot", "2"]).unwrap();
+        assert!(matches!(profiles.cli.command, Command::Sim { command: Some(SimCommand::Profiles { slot: 2 }) }));
+        assert!(TestPhoneCli::try_parse_from(["phone", "sim", "profiles"]).is_err());
+        assert!(TestPhoneCli::try_parse_from(["phone", "sim", "profiles", "--slot", "3"]).is_err());
 
         let probe =
             TestPhoneCli::try_parse_from(["phone", "sim", "probe", "--slot", "1", "--live", "--timeout-ms", "1500"])

@@ -98,3 +98,16 @@ The Galaxy S25 Ultra fork (branch `s25-ultra-sm8750`). Author: **YumikoHayamato*
 | [Droid-VM/UniXNU-droidvm](https://github.com/Droid-VM/UniXNU-droidvm) f9121cd `package/DroidVMMotionHid.inc`, `DroidVMSensorProcessor.cpp`, `DroidVMMotion.c` | Droid-VM, BSD-2-Clause-Patent | the motion sensors as an iPad's SPU HID devices and their command channel, proven on iPadOS 27 24A446 | staged into the HID archive (`kernel/patches/oneios-hosted/hid`, `oneios-tool kernel gen hid`) |
 | [UniXNU/ShengHidInput](https://github.com/UniXNU/ShengHidInput) 24f1f3f `NativeHidInput.cpp` | UniXNU, BSD-2-Clause-Patent | the event driver's vtable copy (dispatch wrapped, every slot's discriminator checked) | `kernel/patches/oneios-hosted/hid/OneiOSALSEvents.cpp` |
 | [jesvi-eulah/Jesvi-iOS](https://github.com/jesvi-eulah/Jesvi-iOS) a13e406 `userland/src/inject_sensors.c` | Jesvi-iOS (HakiOS), MIT (`userland/`) | what CoreBrightness checks on an ALS service: Built-In, VendorID 0x5ac, `ALSCurveInfo`, the illuminance field 0xC000B | `drivers/brightness/OneiOSALSDevice.cpp` |
+
+### Experimental native cellular
+
+The rooted S25 Ultra's native-cellular transport and Messages migration work were adapted from [ASoftware's asoft-hosted](https://github.com/alpersamur3/asoft-hosted/tree/f3af69576aff59c8b54058586c95236e7c290244). The original credits also name [libqmi](https://gitlab.freedesktop.org/mobile-broadband/libqmi) as the source of QMI message and TLV descriptions. The copied MIT sources keep both projects' notices.
+
+## iDroid: display handoff design
+
+The [iDroid project by tiann and contributors](https://github.com/tiann/iDroid) inspired OneiOS's
+[idle display-worker wake coalescing](https://github.com/tiann/iDroid/blob/e9d1ed20b7f54574c7f93b26e57e27ce1be28477/gpu/patches/reims-vgpu.patch#L35-L52)
+and the follow-on work to avoid copying stale or unchanged pixels. Their
+[Core Animation blur comparison](https://github.com/tiann/iDroid/blob/main/scripts/boot-gpu.sh#L33-L47)
+also motivated the optional render-pass blur test. The OneiOS changes are independent
+implementations; no iDroid source or vendor GPU workarounds were imported.

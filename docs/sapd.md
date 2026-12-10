@@ -61,6 +61,11 @@ skipped byte through the reader. Their hardware-ID override patch is **not** tak
 
 ## The build
 
+`oneios-tool build guest compat` builds the in-tree Apple ID, activation, and location shims plus the
+FairPlay companion for the default release add-on. It does not build standalone SAPD or fetch Apple assets.
+The release checks the two hosted kernel patches and logs inclusion per guest build. The separate SAPD kit
+below is separate from the runtime package.
+
 The Rust guest builder owns the orchestration (no Python, no Go module in the tree, no Apple file in the
 repo — everything it downloads or builds lands in git-ignored `out/`):
 
@@ -101,7 +106,11 @@ host/assets. The iOS component additionally needs the repo's ld64 SDK toolchain 
 needs ldid (found in `PATH` or the iOS cctools directory). Missing tools for an explicitly selected
 component are errors. A phone boot remains a separate Mac-driven test.
 
-## Staging into the image (opt-in)
+## Staging into the image
+
+A local repository-backed image build requires the complete phone kit by default and rejects a
+missing or unsigned component before staging. Use `--no-sapd` to opt out explicitly. The app's
+phone-only image builder does not install this local kit or acquire its Apple assets by default.
 
 `sapd` is too big for the RAM disk, so it goes in the flash image like the reference. On OneiOS the
 mapping is:
@@ -184,6 +193,18 @@ inert — no S24 Ultra default changes for a non-sapd boot. Each gated exec logs
 and staged into the same NGPUADD2 addon under `addons/` (union-mounted at `/System/Library/Extensions/` by hosted 0031).
 Each shim is injected automatically when its dylib is present in `/System/Library/Extensions/` unless disabled via
 `boot-args-add=oneios-appleid-compat=0`:
+
+Every hook checks the method's real type encoding before it replaces anything and refuses with
+`Unexpected <hook> ABI` rather than hooking a method it does not understand (`oneios_matches_signature`, whose
+decisions are the host-tested `oneios_type_matches_c` in `OneiOSCompatLogic.h`): `BOOL` accepts `B` and `c`,
+`INT` accepts every integer width (`c C s S i I l L q Q`), an expected object accepts `@` and a block `@?`, and
+everything else must match byte for byte. An iOS 27.2.1 (24B156) boot showed three shapes the earlier, narrower
+check refused: `-[AMSURLSession dataTaskWithRequest:signpostID:completionHandler:]` declares its signpostID `I`
+and its completion handler `@?`, `-[SSVFairPlaySAPSession signData:completionBlock:]` declares its block `@?`,
+and `+[AMSPurchaseProtocolHandler reversePushSamplingPercentageForTask:]` carries three arguments (class,
+selector, task). Fixed on 2026-12-10; the hooks are still not phone-proven on 24B156. Every hook of an activator
+is tried whatever the others did (`oneios_try_hook`): a selector whose ABI a build does not have no longer keeps
+the remaining hooks of the same activator from being installed, and the activator reports the first refusal.
 
 - `/System/Library/Extensions/liboneios-appleid.dylib` (`tools/sapd/compat/OneiOSAppleID.mm`) -> `akd`, `accountsd`,
   `appstored`, `itunesstored`, `amsaccountsd`, and `AppStore` (colon-joined as
@@ -304,7 +325,9 @@ addon).** Verified live on the phone:
      `(in=32 out=32)` (~35x `0xe00002c7`). `OneiOSFairPlay.cpp` now answers 4-byte wire queries on selectors 22/23
      alongside the full 104/24-byte structs (verified `0x0` in boot 13), keeps hardware-keyed selectors 21 (`in=552`)
      and 40 (`in=32`) honestly refused (`0xe00002c7`, zero DRM bypass), and raises `kMaxSelector` to 48 to deduplicate
-     selector 40 logs.
+     selector 40 logs. Since 2026-12-10 a refused selector-21 frame also prints why, a bounded number of times per
+     boot: `oneios-fairplay: selector 21 refused: <reason> (len=<n> in[0]=<b0> in[1]=<b1> head=<w0> <w1>)`, so a boot
+     log says which check saw the frame and what its head was (kernel/patches/oneios-hosted/fairplay/README.md).
   2. When real `fairplayd.H2` returned from `main()` (~2–5 s after startup), dyld's `libSystemHelpers->exit()` bypassed
      `__DATA,__interpose` on `exit`/`_exit` and caused a 10.5 s respawn loop that left `com.apple.fairplayd.versioned`
      unserviced and stalled Apple Music's Radio tab. `fairplay_serve.c` now arms `atexit()` + `__attribute__((destructor))`
@@ -331,5 +354,5 @@ Weather showing a forecast are the acceptance proxies.
 
 ## Not one-boot probe
 
-This is a real service (a signer + a boot job + an opt-in image stage), not a probe. The only "probe"
+This is a real service (a signer + a boot job + a local image stage), not a probe. The only "probe"
 surface is a cheap lasting `sign(N bytes) -> …` log line that a staged boot needs to prove the chain.

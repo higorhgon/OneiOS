@@ -1305,7 +1305,7 @@ fn display_mode() {
                 p.len() == 4
                     && p[0] == "dyld_shared_cache_arm64e.01"
                     && p[2].len() == p[3].len()
-                    && p[2].len() % 8 == 0,
+                    && p[2].len().is_multiple_of(8),
                 "{build}: {f}"
             );
         }
@@ -1362,6 +1362,7 @@ fn host_clear(mut c: Config) -> Config {
     c.host_root.clear();
     c.host_line.clear();
     c.confirmed_s24_ultra_b = false;
+    c.native_touch_wake_host = false;
     c.s24_motion_coalesce_host = false;
     c.s25_plus_gpsd_loop_host = false;
     c.gpu_frame_offload = false;
@@ -1369,6 +1370,69 @@ fn host_clear(mut c: Config) -> Config {
     c.host = None;
     c.given.remove("host-device");
     c
+}
+
+#[test]
+fn native_touch_wake_host_requires_matching_known_oled_hardware() {
+    for (row, model, device, soc) in [
+        ("galaxy-s23", "SM-S911B", "dm1q", "SM8550"),
+        ("galaxy-s24-ultra", "SM-S928U1", "e3q", "SM8650"),
+        ("galaxy-s25", "SM-S931B", "pa1q", "SM8750"),
+        ("galaxy-s25-plus", "SM-S936B", "pa2q", "SM8750"),
+        ("galaxy-s25-ultra", "SM-S938B", "pa3q", "SM8750"),
+        ("galaxy-s26", "SC-51G", "m1q", "SM8850"),
+        ("galaxy-s26-ultra", "SM-S948B", "m3q", "SM8850"),
+    ] {
+        let host = bhw::host_find(row).unwrap();
+        let mut facts =
+            bhw::HostFacts { model: model.into(), device: device.into(), soc_model: soc.into(), ..Default::default() };
+        assert!(native_touch_wake_host(host, &facts), "{row}");
+        facts.soc_model = "unknown".into();
+        assert!(!native_touch_wake_host(host, &facts), "{row}: mismatched SoC");
+        facts.soc_model = soc.into();
+        facts.device = "unknown".into();
+        assert!(!native_touch_wake_host(host, &facts), "{row}: mismatched device");
+        facts.device = device.into();
+        facts.model = "unknown".into();
+        assert!(!native_touch_wake_host(host, &facts), "{row}: forced profile only");
+    }
+    let host = bhw::host_find("galaxy-s24-ultra").unwrap();
+    let mut previous = bhw::HostFacts { model: "SM-S928B".into(), ..Default::default() };
+    assert!(native_touch_wake_host(host, &previous));
+    previous.device = "unknown".into();
+    assert!(!native_touch_wake_host(host, &previous));
+
+    let not_takeover = bhw::host_find("galaxy-a56").unwrap();
+    let facts = bhw::HostFacts {
+        model: "SM-A566E".into(),
+        device: "a56x".into(),
+        soc_model: "s5e8855".into(),
+        ..Default::default()
+    };
+    assert!(!native_touch_wake_host(not_takeover, &facts));
+}
+
+#[test]
+fn native_touch_wake_defaults_only_in_exclusive_takeover_and_can_be_disabled() {
+    let dir = testdir("native-touch-wake");
+    let image = image_set(&dir, "host-image");
+    let meminfo = dir.join("meminfo");
+    write(&meminfo, "MemTotal:       11746000 kB\nMemAvailable:    9000000 kB\n");
+    let props = dir.join("s25u.props");
+    write(&props, "[ro.product.model]: [SM-S938B]\n[ro.product.device]: [pa3q]\n[ro.soc.model]: [SM8750]\n");
+    let props = props.to_str().unwrap();
+    let rig = HostRig { image, meminfo: meminfo.to_str().unwrap().into(), root: dir.to_str().unwrap().into() };
+    let start = rig.finish(Some(props), None, None).unwrap();
+    assert!(start.wants_native_touch_wake());
+    assert!(start.touch_sleep);
+    assert!(!rig.finish(Some(props), None, Some("touch-wake-gesture=0")).unwrap().wants_native_touch_wake());
+    assert!(!rig.finish(Some(props), None, Some("touch-exclusive=0")).unwrap().wants_native_touch_wake());
+    assert!(!rig.finish(Some(props), None, Some("session-mode=hosted")).unwrap().wants_native_touch_wake());
+    assert!(!rig
+        .finish(None, Some("galaxy-s25-ultra"), Some("touch-wake-gesture=1"))
+        .unwrap()
+        .wants_native_touch_wake());
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1396,50 +1460,26 @@ fn s24_motion_coalesce_is_scoped_and_can_be_disabled() {
 }
 
 #[test]
-fn s24_camera_workaround_matches_only_the_reported_path() {
-    let dir = testdir("s24-camera-spin");
+fn s24_takeover_defaults_do_not_disable_the_camera_daemon() {
+    let dir = testdir("s24-torch-default");
     let image = image_set(&dir, "host-image");
     let meminfo = dir.join("meminfo");
     write(&meminfo, "MemTotal:       11746000 kB\nMemAvailable:    9000000 kB\n");
     let rig = HostRig { image, meminfo: meminfo.to_str().unwrap().into(), root: dir.to_str().unwrap().into() };
     let props = host_props(&dir, "s24u", "SM-S928B", "SM8650");
-    let c = rig.finish(Some(&props), None, Some("display=drm")).unwrap();
-    let enabled = |mut c: Config, build, have_3d| {
-        let before = c.boot_args.clone();
-        let changed = c.apply_s24_camera_workaround(build, have_3d, BOOT_ARGS_SIZE);
-        assert_eq!(changed, c.boot_args != before);
-        if changed {
-            assert!(c.boot_args.contains("com.apple.intelligenceplatformd,com.apple.cameracaptured "));
-        }
-        changed
-    };
-    assert!(enabled(c.clone(), Some("24B156"), true));
-    assert!(!enabled(c.clone(), Some("24A446"), true));
-    assert!(!enabled(c.clone(), None, true));
-    assert!(!enabled(c.clone(), Some("24B156"), false));
-    let mut legacy = c.clone();
-    legacy.legacy_boot_args = true;
-    assert!(!enabled(legacy, Some("24B156"), true));
-    for extras in [&["display=drm", "session-mode=hosted"][..], &["display=shm"]] {
-        assert!(!enabled(rig.finish_sets(Some(&props), None, extras).unwrap(), Some("24B156"), true));
-    }
-    for (name, model, soc) in
-        [("s24u-other", "SM-S928U1", "SM8650"), ("s24-plus", "SM-S926B", "SM8650"), ("s25u", "SM-S938B", "SM8750")]
-    {
-        let other = host_props(&dir, name, model, soc);
-        assert!(!enabled(rig.finish(Some(&other), None, Some("display=drm")).unwrap(), Some("24B156"), true));
-    }
+    let cfg = rig.finish(Some(&props), None, Some("display=drm")).unwrap();
+    assert!(!cfg.boot_args.contains("com.apple.cameracaptured"));
     fs::remove_dir_all(dir).ok();
 }
 
 #[test]
-fn s24_camera_workaround_preserves_existing_labels_and_rollback() {
+fn additive_job_disable_preserves_existing_labels_and_explicit_enable() {
     let patch = |s: &str, size| {
         let mut args = s.to_owned();
-        let added = disable_job_boot_arg(&mut args, size, "com.apple.cameracaptured");
+        let added = disable_job_boot_arg(&mut args, size, "com.apple.gpsd");
         (args, added)
     };
-    let label = "com.apple.cameracaptured";
+    let label = "com.apple.gpsd";
     let existing = "-v oneios-disable-jobs-add=one,two debug=0x8";
     assert_eq!(
         patch(existing, BOOT_ARGS_SIZE),
@@ -1487,6 +1527,21 @@ fn s25_plus_gpsd_workaround_is_scoped_and_reversible() {
         let mut cfg = rig.finish(Some(&other), Some("galaxy-s25-plus"), None).unwrap();
         assert!(!cfg.apply_s25_plus_gpsd_workaround(Some("24B156"), BOOT_ARGS_SIZE));
     }
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn a55_serial_follows_host_image_and_cli_precedence() {
+    let dir = testdir("a55-serial");
+    let image = image_set(&dir, "image");
+    let meminfo = dir.join("meminfo");
+    write(&meminfo, "MemTotal: 11746000 kB\nMemAvailable: 9000000 kB\n");
+    let rig = HostRig { image: image.clone(), meminfo: meminfo.display().to_string(), root: dir.display().to_string() };
+    let props = host_props(&dir, "a55", "SM-A556E", "s5e8845");
+    assert_eq!(rig.finish(Some(&props), None, None).unwrap().ios16_serial, "ONEIOS16A55");
+    write(PathBuf::from(&image).join("xnuhost.conf"), "ios16-serial=IMAGETEST16\n");
+    assert_eq!(rig.finish(Some(&props), None, None).unwrap().ios16_serial, "IMAGETEST16");
+    assert_eq!(rig.finish(Some(&props), None, Some("ios16-serial=CLITEST16")).unwrap().ios16_serial, "CLITEST16");
     fs::remove_dir_all(dir).ok();
 }
 
@@ -1952,6 +2007,7 @@ fn host_device() {
                     let min = if c.ram_lock || c.ram_ondemand { c.ram_unlock_below + RAM_VALVE_MARGIN } else { 0 };
                     assert_eq!(c.ram_session_reserve, want.ram_session_reserve.max(min));
                 }
+                "ram-heap" => assert!(c.ram_heap == want.ram_heap && !c.ram_lock && !c.ram_prefault),
                 _ => assert_eq!(c.hw, hw.hw),
             }
         }
@@ -2051,6 +2107,9 @@ fn session_mode() {
     let s25 = host_props(&dir, "mode-s25", "SM-S931B", "SM8750");
     let s25p = host_props(&dir, "mode-s25p", "SM-S936B", "SM8750");
     let s23 = host_props(&dir, "mode-s23", "SM-S911B", "SM8550");
+    let s22 = dir.join("mode-s22-plus.props");
+    write(&s22, "[ro.product.model]: [SM-S906U1]\n[ro.product.device]: [g0q]\n[ro.soc.model]: [SM8450]\n");
+    let s22 = s22.to_str().unwrap();
     let a56 = host_props(&dir, "mode-a56", "SM-A566E", "s5e8855");
     let mia3 = host_props(&dir, "mode-mia3", "Mi A3", "SM6125");
     let pixel = host_props(&dir, "mode-pixel", "Pixel 11 Pro", "Tensor G5");
@@ -2088,6 +2147,11 @@ fn session_mode() {
         let c = mode_finish(&rig, non_takeover, &[]).unwrap();
         assert!(c.session_mode == SessionMode::Hosted && !c.touch_exclusive && c.takeover_line().is_none());
     }
+    let c = mode_finish(&rig, s22, &[]).unwrap();
+    assert_eq!(c.host, find("galaxy-s22-plus"));
+    assert_eq!((c.scale, c.corner_radius), (3, 34));
+    assert!(c.session_mode == SessionMode::Hosted && !c.touch_exclusive);
+    assert!(mode_finish(&rig, s22, &["--set", "session-mode=takeover"]).is_err());
     let mut c = Config::new();
     assert!(c.set("session-mode", "android").is_err() && c.set("session-mode", "").is_err());
     assert!(c.session_mode == SessionMode::Hosted && !c.given("session-mode"));
@@ -2230,6 +2294,10 @@ fn session_mode() {
     // takeover line only when not the default (takeover-reclaim=1, keep); words xnuhost does not take are refused.
     let mut c = Config::new();
     assert!(c.takeover_reclaim && c.takeover_swappiness.is_none());
+    assert!(!c.s25_case_cpu_cap);
+    assert!(c.set("s25-case-cpu-cap", "1").is_ok() && c.s25_case_cpu_cap);
+    assert!(c.set("s25-case-cpu-cap", "2").is_err());
+    assert!(c.set("s25-case-cpu-cap", "0").is_ok() && !c.s25_case_cpu_cap);
     assert!(c.set("takeover-reclaim", "0").is_ok() && !c.takeover_reclaim);
     assert!(c.set("takeover-swappiness", "20").is_ok() && c.takeover_swappiness == Some(20));
     assert!(c.set("takeover-swappiness", "keep").is_ok() && c.takeover_swappiness.is_none());
@@ -2460,8 +2528,13 @@ fn the_switches() {
     // takeover-ram (2026-11-23): the takeover's memory steps and option C, in the line after stop-loop and ram-fit-terms.
     let mut m = Config::default();
     assert!(m.switches_line().contains(
-        " stop-loop=wait takeover-reclaim=1 takeover-swappiness=keep task-trim=1 timer-coalesce=1 ram-fit-terms=tasks ram-ondemand=0 "
+        " stop-loop=wait takeover-reclaim=1 takeover-swappiness=keep \
+         oneios-blur-render-pass=0 task-trim=1 timer-coalesce=1 ram-fit-terms=tasks ram-ondemand=0 "
     ));
+    let blur = Config { boot_args: "oneios-blur-render-pass=1".into(), ..Config::default() };
+    let line = blur.switches_line();
+    assert!(line[..line.len().min(xh_core::log::LINE_MAX)].contains(" oneios-blur-render-pass=1 "));
+    assert!(line.ends_with("not at the default: oneios-blur-render-pass"), "{line}");
     for (k, v) in [("takeover-reclaim", "0"), ("takeover-swappiness", "20"), ("ram-ondemand", "1")] {
         assert!(m.set(k, v).is_ok(), "{k}={v}");
     }
@@ -2581,6 +2654,15 @@ fn ios16_fixups_only_for_20f66_once_and_switchable() {
     // the identity: 20 bytes (MobileGestalt's product-id length), a serial the loader's layout takes
     assert_eq!(IOS16_PRODUCT_ID.len(), 20);
     assert!(xnuloader::machine::serial_number_property(IOS16_SERIAL).is_some());
+    // ios16-serial=: the default, the A55's, and the loader's rule (8 to 20 characters of A-Z and 0-9)
+    assert_eq!(c.ios16_serial, IOS16_SERIAL);
+    c.set("ios16-serial", "ONEIOS16A55").unwrap();
+    assert_eq!(c.ios16_serial, "ONEIOS16A55");
+    c.set("ios16-serial", "ONEIOS16A5").unwrap();
+    assert_eq!(c.ios16_serial, "ONEIOS16A5");
+    for bad in ["ONEIO16", "ONEIOS16A5560123456789", "oneios16a55", "ONEIOS-6A55", "ONEIOS 6A55"] {
+        assert!(Config::default().set("ios16-serial", bad).is_err(), "{bad}");
+    }
 }
 
 #[test]
@@ -2710,7 +2792,7 @@ fn the_catalog() {
         assert_eq!(c.switch_value(s.name).as_deref(), Some(s.default), "{}: the default's value", s.name);
     }
     // a key: never a value the parser refuses (these are checked loosely: their rule is the length at most)
-    const LOOSE: [&str; 15] = [
+    const LOOSE: [&str; 16] = [
         "host-device",
         "panel-fallback",
         "text-fixup",
@@ -2719,6 +2801,7 @@ fn the_catalog() {
         "disk",
         "disk-rw",
         "data-store",
+        "ios16-serial",
         "keystore-tee-alias",
         // the device-identity profile: its own rules (oneios_switches::identity), not only a length
         "identity-serial",
@@ -2867,7 +2950,7 @@ fn separate_user_config_precedence_and_fallback() {
     assert_eq!(separate_config_path("/tmp/xh-standalone-dir", ""), None);
 
     // Fallback: without `<stage>/config/xnuhost.conf`, legacy `overlay/userland/xnuhost.conf` overrides `image/xnuhost.conf`.
-    write(&image_conf, "scale=2\npen=off\nencoder=off\n");
+    write(&image_conf, "scale=2\npen=off\nencoder=off\ntouch-wake-gesture=1\n");
     write(&overlay_conf, "scale=3\npen=auto\n");
     let c = run(&["--image", &image, "--data", data.to_str().unwrap(), "--ram", "4G"]).unwrap();
     assert_eq!(c.scale, 3);
@@ -2881,7 +2964,7 @@ fn separate_user_config_precedence_and_fallback() {
     // while keeping untouched keys (like `scale=3`) from image defaults.
     write(
         &user_conf,
-        "pen=off\nencoder=auto\ngpu-down=bottom\ncpu-ui-hold-ms=250\nframe-gap-probe=1\nthermal-cap-dwell-ms=120000\nthermal-cap-uclamp-max=448\n",
+        "pen=off\nencoder=auto\ngpu-down=bottom\ncpu-ui-hold-ms=250\nframe-gap-probe=1\ntouch-wake-gesture=0\nthermal-cap-dwell-ms=120000\nthermal-cap-uclamp-max=448\n",
     );
     let c = run(&["--image", &image, "--data", data.to_str().unwrap(), "--ram", "4G"]).unwrap();
     assert_eq!(c.scale, 3);
@@ -2890,6 +2973,7 @@ fn separate_user_config_precedence_and_fallback() {
     assert_eq!(c.gpu_down, GpuDown::Bottom);
     assert_eq!(c.cpu_ui_hold_ms, 250);
     assert!(c.frame_gap_probe);
+    assert!(!c.touch_wake_gesture);
     assert_eq!(c.thermal_cap_dwell_ms, 120_000);
     assert_eq!(c.thermal_cap_uclamp_max, Some(448));
     let switches = c.switches_line();
@@ -2912,6 +2996,8 @@ fn separate_user_config_precedence_and_fallback() {
         "--set",
         "frame-gap-probe=0",
         "--set",
+        "touch-wake-gesture=1",
+        "--set",
         "thermal-cap-dwell-ms=0",
         "--set",
         "thermal-cap-uclamp-max=0",
@@ -2922,6 +3008,7 @@ fn separate_user_config_precedence_and_fallback() {
     assert_eq!(c.gpu_down, GpuDown::Governor);
     assert_eq!(c.cpu_ui_hold_ms, 0);
     assert!(!c.frame_gap_probe);
+    assert!(c.touch_wake_gesture);
     assert_eq!(c.thermal_cap_dwell_ms, 0);
     assert_eq!(c.thermal_cap_uclamp_max, Some(0));
 
