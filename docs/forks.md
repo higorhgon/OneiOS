@@ -1,4 +1,4 @@
-# Devices and forks (2026-12-09)
+# Devices and forks (2026-12-10)
 
 One project, many phones. This file maps every known OneiOS device fork: what runs where,
 what already flowed back into `main`, and what is still fork-only. Status as of 2026-12-07;
@@ -7,6 +7,28 @@ fork contents move fast and this file will go stale — the dates say when it wa
 Our own target stays the rooted Galaxy S24 Ultra (the owner's SM-S928B, SM8650; every SM-S928 model, the Canadian
 SM-S928W too, takes the same path: `docs/hardware.md` 7h, "The S24 Ultra's models"); everything below is
 judged by what it teaches `main` or what runs on more phones without breaking the S24 Ultra.
+
+## gdlukee's S23 PR #195: guards above the SVM window, an idea to port later (2026-12-10, read only, nothing ported)
+
+[akshaynexus/OneiOS#195](https://github.com/akshaynexus/OneiOS/pull/195) (`gdlukee/OneiOS` branch `s23-fault-keepalive`,
+commit `68c1a041`; an earlier form on `s23-3d-takeover`, `4e5d667b`) is a second S23 (`SM-S911B`) port. Its first
+part, keeping the contexts on the GPU after a fault, we already have (`ONEIOS_KGSL_SVM_FAULT_CUTOFF=0` in the
+`galaxy-s23` row). Its second part is new to us:
+
+- **The idea:** on the Adreno 740 only (chip `0x43050a00`), raise `Guards::va_limit` to `0x80_0000_0000`, so the
+  fault watcher can map a guard (a zero-filled KGSL SVM buffer) at fault addresses above the SVM window as well.
+  Our `Guards::map` (`runtime/xnuhost/src/gpu3d_kgsl_svm.rs`) refuses any address outside `[va_start, va_start +
+  va_size)`, the 16 GiB window from `0x3c00000000`; every one of the S23's faults is above it, so each fault line
+  ends `no guard` (2,375 of them in the tenth boot, [s23.md](s23.md)). With a guard there, the shader's stray read
+  returns zeros and the address stops faulting.
+- **What it could fix:** the steady GPU page faults of backboardd, Weather, the poster extensions, WidgetRenderer
+  and iconservicesagent (about 100 a minute in the tenth boot), and maybe icons drawn from those reads.
+- **To check before porting:** a USE_CPU_MAP guard needs the same host address free in xnuhost (39-bit user VA
+  ends at `0x80_0000_0000`, so the range fits, but nothing of ours may sit there); `GUARDS_MAX` is 16, while the
+  tenth boot faulted in slices 119-127 and 377-383 at many distinct addresses, so the guards may run out (the
+  first ones win); keep it in the `galaxy-s23` row, not in the shared defaults. The PR was tested in one short
+  session only (no `submits refused`, no GPU reset, no respring); a longer S23 boot should compare the count of
+  `GPU page fault` lines and the frame rate.
 
 ## asoft-hosted, potential fixes to port later (2026-12-09, read only, nothing ported)
 
